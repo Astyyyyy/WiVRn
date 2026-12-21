@@ -842,6 +842,11 @@ void wivrn::wivrn_connection::send_video_batch_multipath(std::span<to_headset::v
 	multipath_flush_pending(result, now, true);
 	multipath_flush_retransmissions(result, now);
 
+	// Deferred from a non-video sender that the secondary refused: tearing the
+	// path down here is safe because the scheduler lock is held.
+	if (_multipath_send_failed.exchange(false))
+		multipath_disable("stream send refused");
+
 	std::vector<multipath::scheduler::shard_info> infos;
 	infos.reserve(shards.size());
 	for (const auto & shard: shards)

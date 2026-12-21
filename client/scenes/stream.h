@@ -34,6 +34,7 @@
 #include "wivrn_client.h"
 #include "wivrn_packets.h"
 #include "xr/space.h"
+#include <chrono>
 #include <mutex>
 #include <optional>
 #include <queue>
@@ -261,6 +262,10 @@ public:
 	void operator()(to_headset::pin_check_2 &&) {};
 	void operator()(to_headset::pin_check_4 &&) {};
 	void operator()(to_headset::handshake &&) {};
+	// The secondary endpoint is settled during the handshake; these arrive on
+	// the control socket only while the session is being set up.
+	void operator()(to_headset::multipath_accept &&) {};
+	void operator()(to_headset::multipath_reject &&) {};
 	void operator()(to_headset::server_message &&);
 	void operator()(to_headset::video_stream_data_shard &&);
 	void operator()(to_headset::haptics &&);
@@ -299,6 +304,24 @@ public:
 	std::optional<std::string> pop_stream_error();
 
 private:
+	// Receiver-side multipath state. The tracker holds the per-path delivery
+	// evidence the sender schedules from; the selector chooses this client's
+	// own uplink from the same evidence. Only the network thread touches them.
+	wivrn::multipath::delivery_tracker _multipath_tracker;
+	wivrn::multipath::receiver_selector _multipath_selector;
+	uint64_t _multipath_feedback_seq = 0;
+	uint64_t _multipath_feedback_interval_us = 25'000;
+	std::chrono::steady_clock::time_point _multipath_last_feedback{};
+	bool _multipath_active = false;
+	bool _multipath_uplink_steering = true;
+
+	void multipath_configure();
+	void multipath_note_shard(wivrn::multipath::path_index path,
+	                          const wivrn::shard_accumulator::delivery_report & report,
+	                          uint64_t wire_bytes,
+	                          bool frame_complete);
+	void multipath_send_feedback();
+
 	void process_packets();
 	void tracking();
 	void read_actions();

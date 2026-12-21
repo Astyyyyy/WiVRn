@@ -22,20 +22,115 @@
 #include "application.h"
 #include "utils/i18n.h"
 #include "utils/named_thread.h"
+#include "wivrn_multipath.h"
 
+#include <algorithm>
 #include <spdlog/spdlog.h>
 #include <uni_algo/case.h>
+#include <utility>
+
+// Multipath is receiver-driven: the headset is the only side that can see what
+// each path actually delivered, so it accounts for every shard and reports that
+// evidence to the sender on the reliable control socket.
+void scenes::stream::multipath_configure()
+{
+	_multipath_active = network_session->multipath_active();
+	if (not _multipath_active)
+		return;
+
+	try
+	{
+		const auto cfg = wivrn::multipath::config::from_env();
+		_multipath_feedback_interval_us = cfg.feedback_interval_us;
+		_multipath_uplink_steering = cfg.uplink_steering;
+
+		wivrn::multipath::receiver_selector::config selector_cfg;
+		selector_cfg.sample_interval_us = cfg.feedback_interval_us;
+		selector_cfg.switch_ratio = cfg.uplink_switch_ratio;
+		selector_cfg.confirm_samples = cfg.uplink_confirm_samples;
+		_multipath_selector = wivrn::multipath::receiver_selector(selector_cfg);
+
+		spdlog::info("Multipath: receiver accounting active, feedback every {} us",
+		             cfg.feedback_interval_us);
+	}
+	catch (const std::exception & e)
+	{
+		spdlog::warn("Ignoring invalid multipath configuration: {}", e.what());
+	}
+}
+
+void scenes::stream::multipath_note_shard(wivrn::multipath::path_index path,
+                                          const wivrn::shard_accumulator::delivery_report & report,
+                                          uint64_t wire_bytes,
+                                          bool frame_complete)
+{
+	const auto now = std::chrono::steady_clock::now();
+
+	// A shard from a frame already decoded proves nothing about capacity, but it
+	// does prove the path is still delivering.
+	if (not report.dropped_old_frame)
+		_multipath_tracker.record(path, wire_bytes, report.duplicate, report.out_of_order, report.frame_idx, frame_complete);
+	_multipath_selector.note_arrival(path, wire_bytes, now);
+
+	if (not frame_complete || report.duplicate)
+		return;
+
+	if (report.stream_idx >= decoders.size() or not decoders[report.stream_idx].decoder)
+		return;
+
+	// The frame is assembled; ask for what is missing while the decoder can
+	// still use it. Reports expire with the next feedback, so a shard that is
+	// genuinely gone is not requested forever.
+	if (auto gap = decoders[report.stream_idx].decoder->current_gap())
+	{
+		_multipath_tracker.note_frame_gap(path, *gap);
+		_multipath_tracker.note_missing(path, uint64_t(std::popcount(gap->bitmap)));
+	}
+	else
+		_multipath_tracker.note_frame_complete(path, report.frame_idx);
+}
+
+void scenes::stream::multipath_send_feedback()
+{
+	const auto now = std::chrono::steady_clock::now();
+	if (_multipath_last_feedback.time_since_epoch().count() != 0)
+	{
+		const auto elapsed_us = uint64_t(std::max<int64_t>(0, (now - _multipath_last_feedback) / std::chrono::microseconds(1)));
+		if (elapsed_us < _multipath_feedback_interval_us)
+			return;
+	}
+	_multipath_last_feedback = now;
+
+	_multipath_selector.note_sample(now);
+
+	const auto fb = _multipath_tracker.build_feedback(++_multipath_feedback_seq);
+
+	wivrn::from_headset::multipath_feedback packet;
+	packet.seq = fb.seq;
+	packet.paths = fb.paths;
+	packet.nack_count = fb.nack_count;
+	for (uint8_t i = 0; i < fb.nack_count && i < packet.nacks.size(); ++i)
+		packet.nacks[i] = fb.nacks[i];
+
+	if (network_session->send_multipath_feedback(packet) && _multipath_uplink_steering)
+		network_session->set_uplink_path(static_cast<int8_t>(_multipath_selector.selected()));
+}
 
 void scenes::stream::process_packets()
 {
 #ifdef __ANDROID__
 	application::instance().setup_jni();
 #endif
+	multipath_configure();
+
 	while (state_ != state::shutdown)
 	{
 		try
 		{
 			network_session->poll(*this, std::chrono::milliseconds(500));
+
+			if (_multipath_active)
+				multipath_send_feedback();
 		}
 		catch (std::exception & e)
 		{
@@ -76,7 +171,19 @@ void scenes::stream::operator()(to_headset::video_stream_data_shard && shard)
 		// We don't know (yet?) about this stream, ignore packet
 		return;
 	}
-	decoders[idx].decoder->push_shard(std::move(shard));
+
+	// Account for the delivery before the shard is moved into the accumulator:
+	// the socket that carried it is recorded per receive batch, and the shard
+	// that carries the frame timing is what closes a frame on that path.
+	const auto receive_path = wivrn::multipath::current_receive_path;
+	const bool frame_complete = bool(shard.timing_info);
+	const uint64_t wire_bytes = wivrn::serialized_size(shard) + 1 + sizeof(uint64_t);
+
+	wivrn::shard_accumulator::delivery_report report;
+	decoders[idx].decoder->push_shard(std::move(shard), &report);
+
+	if (_multipath_active)
+		multipath_note_shard(receive_path, report, wire_bytes, frame_complete);
 }
 
 void scenes::stream::operator()(to_headset::feature_control && control)

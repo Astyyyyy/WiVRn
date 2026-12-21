@@ -602,12 +602,23 @@ void test_receiver_tracker_accounting()
     CHECK(tracker.record(secondary, 1'400, true, false, 10) == delivery_tracker::outcome::duplicate);
     CHECK(tracker.record(primary, 1'400, false, true, 10) == delivery_tracker::outcome::reorder);
 
+    // A partial frame is not a completion: only the shard carrying the frame
+    // timing may produce the latency sample the sender subtracts its own
+    // submission time from.
+    CHECK(not tracker.counters(primary).has_last_frame);
+    CHECK(tracker.record(secondary, 1'400, false, false, 11, true) == delivery_tracker::outcome::accepted);
+    CHECK(tracker.counters(secondary).has_last_frame);
+    CHECK_EQ(tracker.counters(secondary).last_frame_idx, uint64_t(11));
+    CHECK(not tracker.counters(primary).has_last_frame);
+
     const auto & p = tracker.counters(primary);
     CHECK_EQ(p.delivered_shards, uint64_t(2));
     CHECK_EQ(p.delivered_bytes, uint64_t(2'800));
     CHECK_EQ(p.reorder_events, uint64_t(1));
     CHECK_EQ(tracker.counters(secondary).duplicate_shards, uint64_t(1));
-    CHECK_EQ(tracker.counters(secondary).delivered_bytes, uint64_t(0));
+    // One accepted shard was delivered on the secondary path (the completion of
+    // frame 11); the duplicate of frame 10 there added nothing.
+    CHECK_EQ(tracker.counters(secondary).delivered_bytes, uint64_t(1'400));
 
     tracker.note_frame_gap(primary, nack{0, 11, 3, 2, 0b1010});
     tracker.note_frame_complete(secondary, 12);

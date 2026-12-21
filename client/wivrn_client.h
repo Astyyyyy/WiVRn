@@ -110,18 +110,41 @@ public:
 	void send_stream(T && packet)
 	{
 		if (use_secondary())
-			bytes_sent_ += secondary.send(std::forward<T>(packet));
-		else if (stream)
+		{
+			try
+			{
+				bytes_sent_ += secondary.send(std::forward<T>(packet));
+				return;
+			}
+			catch (const std::exception &)
+			{
+				// The secondary is an extra path: uplink must never block or
+				// fail because of it, so the primary carries the packet.
+			}
+		}
+
+		if (stream)
 			bytes_sent_ += stream.send(std::forward<T>(packet));
 		else
 			bytes_sent_ += control.send(std::forward<T>(packet));
 	}
 
 	// Pre-serialized batches (tracking and friends) follow the same choice.
+	// send_many_raw only throws when the kernel accepted nothing, so falling
+	// back here cannot duplicate part of a batch.
 	size_t send_stream(std::span<serialization_packet> packets)
 	{
 		if (use_secondary())
-			return bytes_sent_ += secondary.send_many_raw(packets);
+		{
+			try
+			{
+				return bytes_sent_ += secondary.send_many_raw(packets);
+			}
+			catch (const std::exception &)
+			{
+			}
+		}
+
 		if (stream)
 			return bytes_sent_ += stream.send_many_raw(packets);
 		return bytes_sent_ += control.send_many_raw(packets);

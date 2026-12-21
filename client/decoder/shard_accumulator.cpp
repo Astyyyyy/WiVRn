@@ -38,6 +38,8 @@ void shard_set::reset(uint64_t frame_index)
 {
 	min_for_reconstruction = -1;
 	data.clear();
+	_highest_seen = 0;
+	_have_highest = false;
 
 	uint8_t stream_index = feedback.stream_index;
 	feedback = {};
@@ -63,18 +65,58 @@ static bool is_complete(const shard_set & shards)
 	return true;
 }
 
-std::optional<uint16_t> shard_set::insert(data_shard && shard, xr::instance & instance)
+shard_set::insert_result shard_set::insert(data_shard && shard, xr::instance & instance)
 {
 	if (empty())
 		feedback.received_first_packet = instance.now();
 
 	auto idx = shard.shard_idx;
+	// A shard landing below one already stored means the two paths delivered the
+	// frame out of order, which the sender needs to see to price reordering in.
+	const bool late = _have_highest and idx < _highest_seen;
+
 	if (idx >= data.size())
 		data.resize(idx + 1);
 	if (data[idx])
-		return {};
+		return {.duplicate = true, .out_of_order = late};
 	data[idx] = std::move(shard);
-	return idx;
+	if (not _have_highest or idx > _highest_seen)
+	{
+		_highest_seen = idx;
+		_have_highest = true;
+	}
+	return {.accepted = idx, .out_of_order = late};
+}
+
+std::optional<wivrn::multipath::nack> shard_set::missing_shards() const
+{
+	if (data.empty())
+		return {};
+
+	// The number of shards in a frame is only known once the shard carrying the
+	// frame timing has arrived; before that, a hole is just a shard in flight.
+	if (not(data.back() and data.back()->timing_info))
+		return {};
+
+	size_t first = 0;
+	while (first < data.size() and data[first])
+		++first;
+	if (first >= data.size())
+		return {};
+
+	const size_t last = std::min(data.size(), first + 64);
+	wivrn::multipath::nack n;
+	n.stream_idx = feedback.stream_index;
+	n.frame_idx = feedback.frame_index;
+	n.first_missing = uint16_t(first);
+	for (size_t idx = first; idx < last; ++idx)
+		if (not data[idx])
+			n.bitmap |= uint64_t(1) << (idx - first);
+	n.described = uint16_t(last - first);
+
+	if (n.bitmap == 0)
+		return {};
+	return n;
 }
 
 static void debug_why_not_sent(const shard_set & shards)
@@ -109,24 +151,52 @@ void shard_accumulator::advance()
 	next.reset(current.frame_index() + 1);
 }
 
-void shard_accumulator::push_shard(video_stream_data_shard && shard)
+std::optional<wivrn::multipath::nack> shard_accumulator::current_gap() const
+{
+	return current.missing_shards();
+}
+
+void shard_accumulator::push_shard(video_stream_data_shard && shard, delivery_report * report)
 {
 	assert(current.frame_index() + 1 == next.frame_index());
+
+	// shard is moved from in the branches below, so record what the receiver
+	// has to report about this delivery first.
+	const uint64_t delivered_frame = shard.frame_idx;
+	const uint8_t delivered_stream = shard.stream_item_idx;
 
 	auto frame_diff = shard.frame_idx - current.frame_index();
 	if (shard.frame_idx < current.frame_index())
 	{
 		// frame is in the past, drop it
 		spdlog::info("Drop shard for old frame {} (current {})", shard.frame_idx, current.frame_index());
+		if (report)
+		{
+			report->frame_idx = delivered_frame;
+			report->stream_idx = delivered_stream;
+			report->dropped_old_frame = true;
+		}
 	}
 	else if (frame_diff == 0)
 	{
-		auto shard_idx = current.insert(std::move(shard), instance);
-		try_submit_frame(shard_idx);
+		auto inserted = current.insert(std::move(shard), instance);
+		if (report)
+		{
+			report->frame_idx = delivered_frame;
+			report->stream_idx = delivered_stream;
+			report->duplicate = inserted.duplicate;
+			report->out_of_order = inserted.out_of_order;
+		}
+		try_submit_frame(inserted.accepted);
 	}
 	else if (frame_diff == 1)
 	{
 		next.insert(std::move(shard), instance);
+		if (report)
+		{
+			report->frame_idx = delivered_frame;
+			report->stream_idx = delivered_stream;
+		}
 		if (is_complete(next))
 		{
 			debug_why_not_sent(current);
@@ -144,7 +214,7 @@ void shard_accumulator::push_shard(video_stream_data_shard && shard)
 
 		advance();
 
-		push_shard(std::move(shard));
+		push_shard(std::move(shard), report);
 	}
 	else
 	{
@@ -155,7 +225,7 @@ void shard_accumulator::push_shard(video_stream_data_shard && shard)
 		current.reset(shard.frame_idx);
 		next.reset(shard.frame_idx + 1);
 
-		push_shard(std::move(shard));
+		push_shard(std::move(shard), report);
 	}
 }
 

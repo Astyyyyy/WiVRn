@@ -20,6 +20,7 @@
 #pragma once
 
 #include "decoder.h"
+#include "wivrn_multipath.h"
 #include "wivrn_packets.h"
 
 #include <memory>
@@ -53,7 +54,24 @@ public:
 		void reset(uint64_t frame_index);
 		bool empty() const;
 
-		std::optional<uint16_t> insert(data_shard &&, xr::instance & instance);
+		// What a submission did to this frame: a second copy of a shard that is
+		// already here is a multipath duplicate, and a shard landing below one
+		// already received is a reordering. Both are reported to the sender, so
+		// the transport must not lose the distinction by returning an empty
+		// optional as it used to.
+		struct insert_result
+		{
+			std::optional<uint16_t> accepted;
+			bool duplicate = false;
+			bool out_of_order = false;
+		};
+
+		insert_result insert(data_shard &&, xr::instance & instance);
+
+		// Shards still missing from the frame being assembled, once its last
+		// shard has arrived and the expected count is known. Up to 64 holes are
+		// described per report, bit set meaning missing.
+		std::optional<wivrn::multipath::nack> missing_shards() const;
 
 		wivrn::from_headset::feedback feedback{};
 
@@ -67,7 +85,12 @@ public:
 		{
 			return feedback.frame_index;
 		}
-	};
+
+	private:
+		uint16_t _highest_seen = 0;
+		bool _have_highest = false;
+
+	public:
 
 private:
 	shard_set current;
@@ -93,7 +116,21 @@ public:
 		next.reset(1);
 	}
 
-	void push_shard(wivrn::to_headset::video_stream_data_shard &&);
+	// Outcome of delivering one shard, for the multipath receiver. The scene
+	// owns the per-path counters, the accumulator owns the frame window.
+	struct delivery_report
+	{
+		uint64_t frame_idx = 0;
+		uint8_t stream_idx = 0;
+		bool duplicate = false;
+		bool out_of_order = false;
+		bool dropped_old_frame = false;
+	};
+
+	void push_shard(wivrn::to_headset::video_stream_data_shard &&, delivery_report * report = nullptr);
+
+	// Retransmission candidates for the frame this decoder is assembling.
+	std::optional<wivrn::multipath::nack> current_gap() const;
 
 	vk::Sampler sampler()
 	{

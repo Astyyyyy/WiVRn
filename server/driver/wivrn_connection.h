@@ -96,6 +96,12 @@ private:
 	};
 	std::deque<shard_template> _templates;
 
+	// A non-video stream send that the secondary path could not take is a
+	// bandwidth event, not a session failure. It is recorded here and acted on
+	// by the video path, which holds the lock the scheduler needs; closing the
+	// socket from the sender thread would race with an encoder submit.
+	std::atomic<bool> _multipath_send_failed{false};
+
 	uint64_t _multipath_batches = 0;
 	uint64_t _multipath_duplicated_bytes = 0;
 	uint64_t _multipath_retransmitted_bytes = 0;
@@ -185,8 +191,22 @@ public:
 			{
 				auto path = uplink_path();
 				if (path && *path == multipath::secondary && secondary)
-					secondary.send(std::forward<T>(packet));
-				else if (stream)
+				{
+					try
+					{
+						secondary.send(std::forward<T>(packet));
+						return;
+					}
+					catch (const std::exception &)
+					{
+						// Nonblocking secondary, so this is a full socket buffer
+						// or a dead path: the primary carries the packet.
+						_multipath_send_failed.store(true);
+						_uplink_path_index.store(-1);
+					}
+				}
+
+				if (stream)
 					stream.send(std::forward<T>(packet));
 				else
 					control.send(std::forward<T>(packet));

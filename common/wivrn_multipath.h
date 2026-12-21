@@ -827,20 +827,35 @@ class delivery_tracker
 
     // already_present and out_of_order come from the accumulator, which owns
     // the frame window and therefore bounds the deduplication state.
-    outcome record(path_index p, uint64_t wire_bytes, bool already_present, bool out_of_order, uint64_t frame_idx)
+    //
+    // frame_complete must mean "the shard that carries the frame timing arrived
+    // on this path", because the sender turns last_frame_idx into a one-way
+    // delay sample by subtracting its own submission time for that frame. A
+    // partial frame would price a shard in flight as if it were a completed
+    // frame, and that latency estimate drives the scheduling decision.
+    outcome record(path_index p,
+                   uint64_t wire_bytes,
+                   bool already_present,
+                   bool out_of_order,
+                   uint64_t frame_idx,
+                   bool frame_complete = false)
     {
         auto & c = _counters[p];
         if (already_present)
         {
             ++c.duplicate_shards;
+            // A duplicate that completes the frame is still the completion the
+            // sender needs; first-arrival deduplication does not hide it.
+            if (frame_complete)
+                note_frame_complete(p, frame_idx);
             return outcome::duplicate;
         }
         ++c.delivered_shards;
         c.delivered_bytes += wire_bytes;
         if (out_of_order)
             ++c.reorder_events;
-        c.last_frame_idx = std::max(c.last_frame_idx, frame_idx);
-        c.has_last_frame = true;
+        if (frame_complete)
+            note_frame_complete(p, frame_idx);
         return out_of_order ? outcome::reorder : outcome::accepted;
     }
 

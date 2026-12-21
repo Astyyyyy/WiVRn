@@ -398,6 +398,9 @@ void wivrn_session::multipath_finish()
 		auto secondary_socket = decltype(secondary)();
 		init_stream(secondary_socket);
 		secondary_socket.set_send_buffer_size(1024 * 1024 * 5);
+		// Nonblocking: a congested secondary path must not hold up the tracking
+		// thread, which sends the headset's own uplink.
+		secondary_socket.set_nonblocking(true);
 
 		// Bound to the offered address so the server can attribute the
 		// datagrams to this session, and so the path really is the offered one.
