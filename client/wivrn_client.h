@@ -78,6 +78,12 @@ private:
 	// still being waited for, where the visitor only looks for the handshake
 	// packet. Without this the answer would be visited and dropped.
 	std::optional<to_headset::packets> _multipath_answer;
+	// The secondary socket is created and introduced, but the path is not used
+	// until a datagram has actually arrived on it. The server can only answer
+	// once its session loop is running, which needs this handshake to finish,
+	// so waiting here for the answer would hold up the session that answers it.
+	bool _multipath_pending_secondary = false;
+	std::chrono::steady_clock::time_point _multipath_secondary_deadline{};
 	// -1 keeps the primary socket; the receiver chooses this from delivery
 	// evidence, not from what the sender decided.
 	std::atomic<int8_t> _uplink_path{-1};
@@ -154,9 +160,20 @@ public:
 		return bytes_sent_ += control.send_many_raw(packets);
 	}
 
+	// Consumes the server's answer on the secondary socket: returns true when
+	// this datagram finishes bring-up, in which case the caller must not show it
+	// to the scene. Defined in the source, where the logging lives.
+	bool secondary_confirmation(const to_headset::packets & packet);
+	void multipath_secondary_timeout();
+
 	template <typename T>
 	int poll(T && visitor, std::chrono::milliseconds timeout)
 	{
+		// Collected before the descriptors below: a timeout closes the secondary,
+		// and a stale descriptor would report an error on a closed socket.
+		if (_multipath_pending_secondary && std::chrono::steady_clock::now() >= _multipath_secondary_deadline)
+			multipath_secondary_timeout();
+
 		auto visit = [&](auto && packet) {
 			const bool answering = std::holds_alternative<to_headset::multipath_accept>(packet)
 			                       || std::holds_alternative<to_headset::multipath_reject>(packet);
@@ -194,7 +211,11 @@ public:
 		{
 			multipath::path_scope scope(multipath::secondary);
 			while (auto packet = secondary.receive_pending(&bytes_received_))
+			{
+				if (secondary_confirmation(*packet))
+					continue;
 				visit(std::move(*packet));
+			}
 		}
 		while (auto packet = control.receive_pending(&bytes_received_))
 			visit(std::move(*packet));
@@ -224,7 +245,7 @@ public:
 		{
 			multipath::path_scope scope(multipath::secondary);
 			auto packet = secondary.receive(&bytes_received_);
-			if (packet)
+			if (packet && not secondary_confirmation(*packet))
 				visit(std::move(*packet));
 		}
 

@@ -346,12 +346,14 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 		stream = decltype(stream)(-1);
 	}
 
-	control.send(to_headset::handshake{.stream_port = port});
-
-	// Secondary endpoint negotiation happens on the session-bound control
-	// socket before the session goes live, so a failure can never interrupt a
-	// running stream; it just leaves the session single-link.
+	// The offer precedes the stream handshake by design, so the secondary
+	// endpoint answer is put on the wire before the handshake that starts the
+	// session: the headset sees the offer, this answer and the handshake in one
+	// batch, and can bring its secondary socket up immediately. A failure here
+	// only ever leaves the session single-link.
 	auto early_packet = multipath_negotiate(stop_token, tick, server_address);
+
+	control.send(to_headset::handshake{.stream_port = port});
 
 	if (early_packet and std::holds_alternative<from_headset::headset_info_packet>(*early_packet))
 	{
@@ -394,6 +396,7 @@ void wivrn::wivrn_connection::reset(std::stop_token stop, TCP && tcp, std::funct
 		secondary = decltype(secondary)(-1);
 	_multipath_active = false;
 	_multipath_early_offer.reset();
+	_multipath_secondary.reset();
 	_stream_keys.reset();
 	_uplink_path_index.store(-1);
 	_templates.clear();
@@ -432,7 +435,11 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::poll_contro
 namespace
 {
 constexpr std::chrono::milliseconds multipath_offer_wait{1000};
-constexpr std::chrono::milliseconds multipath_secondary_wait{2000};
+// Long, because the headset cannot introduce itself before the session is live
+// and this socket is only polled once the session loop is running: the answer
+// can legitimately sit in the queue for as long as session setup takes. Giving
+// up costs only bandwidth, so waiting longer than necessary is the safe error.
+constexpr std::chrono::milliseconds multipath_secondary_wait{15000};
 
 uint64_t shard_wire_bytes(const wivrn::to_headset::video_stream_data_shard & shard)
 {
@@ -530,10 +537,37 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 		}
 
 		secondary = decltype(secondary)();
-		sockaddr_in6 wildcard{};
-		wildcard.sin6_family = AF_INET6;
-		wildcard.sin6_addr = in6addr_any;
-		secondary.bind(wildcard);
+		// The Frame reaches the host over IPv4 on usb0 while these are AF_INET6
+		// sockets, so the dual stack has to be asked for and not assumed:
+		// /proc/sys/net/ipv6/bindv6only decides the default otherwise.
+		secondary.set_v6only(false);
+		// Bound to the address offered, not to a wildcard: a datagram accepted
+		// here then proves the traffic really arrived on the offered link.
+		bool pinned = false;
+		if (auto server_endpoint = multipath::parse_address(selected->address))
+		{
+			auto bind_address = *server_endpoint;
+			bind_address.sin6_port = 0;
+			try
+			{
+				secondary.bind(bind_address);
+				pinned = true;
+			}
+			catch (const std::exception & e)
+			{
+				// An address the kernel will not take must not lose the path.
+				multipath_log(std::string("secondary cannot bind ") + selected->address + ": " + e.what() + "; using a wildcard");
+				secondary = decltype(secondary)();
+				secondary.set_v6only(false);
+			}
+		}
+		if (not pinned)
+		{
+			sockaddr_in6 wildcard{};
+			wildcard.sin6_family = AF_INET6;
+			wildcard.sin6_addr = in6addr_any;
+			secondary.bind(wildcard);
+		}
 		secondary.set_nonblocking(true);
 		secondary.set_send_buffer_size(1024 * 1024 * 5);
 		if (_stream_keys)
@@ -547,7 +581,8 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 		        .port = port,
 		        .mode = static_cast<uint8_t>(_multipath_config->mode),
 		});
-		multipath_log("accept sent on " + offer.interface_name + " server=" + selected->address + " port=" + std::to_string(port));
+		multipath_log("accept sent on " + offer.interface_name + " server=" + selected->address + " port=" + std::to_string(port)
+		              + std::string(" bind=") + (pinned ? "offered" : "wildcard"));
 
 		const auto peer = multipath::parse_address(offer.address);
 		if (not peer)
@@ -558,68 +593,16 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 		}
 
 		// The headset must introduce itself on the secondary socket, from the
-		// address it offered. The port is whatever it bound, so it is taken from
-		// the datagram itself.
-		sockaddr_in6 peer_address{};
-		bool confirmed = false;
-		const auto wait_deadline = std::chrono::steady_clock::now() + multipath_secondary_wait;
-		while (std::chrono::steady_clock::now() < wait_deadline)
-		{
-			if (stop_token.stop_requested())
-				break;
-			tick();
-
-			pollfd pfd{secondary.get_fd(), POLLIN, 0};
-			int r = ::poll(&pfd, 1, 100);
-			if (r < 0)
-			{
-				if (errno == EINTR)
-					continue;
-				break;
-			}
-			if (not (pfd.revents & POLLIN))
-				continue;
-
-			try
-			{
-				auto [raw, addr] = secondary.receive_from_raw();
-				if (memcmp(&addr.sin6_addr, &peer->sin6_addr, sizeof(addr.sin6_addr)) != 0)
-					continue; // not our session's secondary path
-				if (not std::holds_alternative<from_headset::handshake>(raw.deserialize<from_headset::packets>()))
-					continue;
-				peer_address = addr;
-				confirmed = true;
-			}
-			catch (const std::exception &)
-			{
-				continue; // stray or undecryptable datagram
-			}
-			if (confirmed)
-				break;
-		}
-
-		if (not confirmed)
-		{
-			secondary = decltype(secondary)(-1);
-			control.send(to_headset::multipath_reject{.reason = "no handshake on the secondary socket"});
-			multipath_log("secondary path timed out; single link retained");
-			return {};
-		}
-
-		secondary.connect(peer_address);
-		secondary.send(to_headset::handshake{.stream_port = static_cast<int>(secondary.local_port())});
-
-		_multipath_scheduler->note_path_up(multipath::secondary, _multipath_config->initial_capacity_bps);
-		_uplink_path_index.store(static_cast<int8_t>(multipath::primary));
-		_multipath_active = true;
-		_multipath_batches = 0;
-		_multipath_duplicated_bytes = 0;
-		_multipath_retransmitted_bytes = 0;
-
-		multipath_log("secondary up: server " + selected->interface_name + " " + selected->address + ":"
-		              + std::to_string(port) + " <-> headset " + offer.interface_name + " " + offer.address + ":"
-		              + std::to_string(ntohs(peer_address.sin6_port)) + " mode="
-		              + std::string(multipath::mode_name(_multipath_config->mode)));
+		// address it offered; the port is whatever it bound, so it comes from
+		// the datagram itself. It cannot do that before the session is live,
+		// because its own stream handshake is still outstanding, so record what
+		// is pending and finish the confirmation in the session poll loop.
+		multipath_secondary_pending pending;
+		pending.peer = *peer;
+		pending.describe = selected->interface_name + " " + selected->address + ":" + std::to_string(port) + " <-> headset "
+		                   + offer.interface_name + " " + offer.address;
+		pending.deadline = std::chrono::steady_clock::now() + multipath_secondary_wait;
+		_multipath_secondary = std::move(pending);
 	}
 	catch (const std::exception & e)
 	{
@@ -631,8 +614,138 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 	return {};
 }
 
+void wivrn::wivrn_connection::multipath_poll_secondary()
+{
+	if (not _multipath_secondary)
+		return;
+
+	// Someone else gave up on the path: POLLERR on the socket, or a send failure
+	// acted on by the video path. The answer can no longer arrive.
+	if (not secondary)
+	{
+		_multipath_secondary.reset();
+		return;
+	}
+
+	const sockaddr_in6 * peer = &_multipath_secondary->peer;
+	try
+	{
+		while (true)
+		{
+			auto [raw, addr] = secondary.receive_from_raw();
+			if (raw.empty())
+				break;
+			auto & pending = *_multipath_secondary;
+			++pending.datagrams;
+			if (pending.peer_seen.empty())
+				pending.peer_seen = multipath::address_to_text(addr);
+			if (memcmp(&addr.sin6_addr, &peer->sin6_addr, sizeof(addr.sin6_addr)) != 0)
+			{
+				++pending.peer_mismatch;
+				continue; // not this session's secondary path
+			}
+
+			bool is_handshake = false;
+			try
+			{
+				is_handshake = std::holds_alternative<from_headset::handshake>(raw.deserialize<from_headset::packets>());
+			}
+			catch (const std::exception &)
+			{
+				// Stray or undecryptable datagram: count it, keep the session.
+			}
+			if (not is_handshake)
+			{
+				++pending.unusable;
+				continue;
+			}
+
+			multipath_confirm_secondary(addr);
+			return;
+		}
+	}
+	catch (const std::exception & e)
+	{
+		// The socket is nonblocking, so running out of datagrams is the normal
+		// way this loop ends; anything else is worth reporting once.
+		int error = errno;
+		if (auto * pending = _multipath_secondary ? &*_multipath_secondary : nullptr; pending && pending->first_error.empty())
+		{
+			if (error != EAGAIN && error != EWOULDBLOCK && error != EINTR)
+				pending->first_error = e.what();
+		}
+	}
+
+	// The poll loop gives up on the deadline; nothing to do after a drain that
+	// found no handshake but wait for the next readable event.
+}
+
+void wivrn::wivrn_connection::multipath_confirm_secondary(const sockaddr_in6 & peer_address)
+{
+	std::string describe = _multipath_secondary ? _multipath_secondary->describe : std::string();
+	_multipath_secondary.reset();
+
+	const uint16_t port = secondary.local_port();
+	try
+	{
+		secondary.connect(peer_address);
+		// Answer on the new socket: the headset requires proof that the path
+		// carries traffic in both directions before it uses it, because a UDP
+		// submission on its own says nothing about delivery.
+		secondary.send(to_headset::handshake{.stream_port = static_cast<int>(port)});
+	}
+	catch (const std::exception & e)
+	{
+		if (secondary)
+			secondary = decltype(secondary)(-1);
+		_uplink_path_index.store(-1);
+		multipath_log(std::string("secondary path unusable: ") + e.what() + "; single link retained");
+		return;
+	}
+
+	_multipath_scheduler->note_path_up(multipath::secondary, _multipath_config->initial_capacity_bps);
+	_uplink_path_index.store(static_cast<int8_t>(multipath::primary));
+	_multipath_batches = 0;
+	_multipath_duplicated_bytes = 0;
+	_multipath_retransmitted_bytes = 0;
+	// Encoder threads read this without the send lock, so publish the path state
+	// above before a batch can be planned on it.
+	_multipath_active.store(true, std::memory_order_release);
+
+	multipath_log("secondary up: " + describe + ":" + std::to_string(ntohs(peer_address.sin6_port)) + " mode="
+	              + std::string(multipath::mode_name(_multipath_config->mode)));
+}
+
+void wivrn::wivrn_connection::multipath_abandon_secondary(const char * reason)
+{
+	if (not _multipath_secondary)
+		return;
+
+	const auto & pending = *_multipath_secondary;
+	multipath_log(std::string("secondary path gave up; single link retained reason=") + reason
+	              + " datagrams=" + std::to_string(pending.datagrams)
+	              + " peer_mismatch=" + std::to_string(pending.peer_mismatch)
+	              + " unusable=" + std::to_string(pending.unusable)
+	              + " expected_peer=" + pending.describe
+	              + " seen_peer=" + pending.peer_seen
+	              + " first_error=" + pending.first_error);
+	_multipath_secondary.reset();
+
+	if (secondary)
+		secondary = decltype(secondary)(-1);
+	try
+	{
+		control.send(to_headset::multipath_reject{.reason = reason});
+	}
+	catch (const std::exception &)
+	{
+		// A lost reject only means the headset gives up on its own timeout.
+	}
+}
+
 void wivrn::wivrn_connection::multipath_disable(const char * reason)
 {
+	_multipath_secondary.reset();
 	if (secondary)
 		secondary = decltype(secondary)(-1);
 	_uplink_path_index.store(-1);

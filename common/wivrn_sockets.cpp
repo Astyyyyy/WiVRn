@@ -136,6 +136,15 @@ void wivrn::UDP::set_send_buffer_size(int size)
 	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
 }
 
+void wivrn::UDP::set_v6only(bool enable)
+{
+	int value = enable ? 1 : 0;
+	// Without the dual stack an IPv4 peer cannot be reached over this AF_INET6
+	// socket, so a failure here is reported rather than ignored.
+	if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &value, sizeof(value)) < 0)
+		throw std::system_error{errno, std::generic_category()};
+}
+
 void wivrn::UDP::set_nonblocking(bool enable)
 {
 	int flags = fcntl(fd, F_GETFL, 0);

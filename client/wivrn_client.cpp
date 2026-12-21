@@ -433,6 +433,10 @@ void wivrn_session::multipath_finish()
 		// thread, which sends the headset's own uplink.
 		secondary_socket.set_nonblocking(true);
 
+		// The host is reached over IPv4 on the offered link, so the dual stack
+		// must be asked for rather than inherited from the system default.
+		secondary_socket.set_v6only(false);
+
 		// Bound to the offered address so the server can attribute the
 		// datagrams to this session, and so the path really is the offered one.
 		auto bind_address = *local_endpoint;
@@ -447,57 +451,73 @@ void wivrn_session::multipath_finish()
 		auto server_address = *server_endpoint;
 		server_address.sin6_port = htons(accept->port);
 		secondary_socket.connect(server_address);
-		secondary_socket.send(from_headset::handshake{});
-
-		// The server answers on the secondary socket; only a reply there proves
-		// that the new path is usable end to end.
-		bool confirmed = false;
-		// Match the two seconds the server allows for the whole exchange.
-		const auto confirm_deadline = std::chrono::steady_clock::now() + 2s;
-		while (not confirmed && not timed_out(confirm_deadline))
+		// A nonblocking socket can refuse the submission outright, and one the
+		// kernel accepted is still not proof of delivery, so the path stays
+		// unused until a datagram has been seen arriving on it.
+		size_t hello_bytes = 0;
+		std::string hello_error;
+		try
 		{
-			pollfd pfd{secondary_socket.get_fd(), POLLIN, 0};
-			int r = ::poll(&pfd, 1, 100);
-			if (r < 0)
-			{
-				if (errno == EINTR)
-					continue;
-				break;
-			}
-			if (not (pfd.revents & POLLIN))
-				continue;
-
-			// UDP::receive_pending only drains datagrams already read from the
-			// socket, so read after poll reports readability; recvmmsg also
-			// queues the rest of the batch for receive_pending.
-			for (auto packet = secondary_socket.receive(); packet; packet = secondary_socket.receive_pending())
-			{
-				if (std::holds_alternative<to_headset::handshake>(*packet))
-					confirmed = true;
-			}
+			hello_bytes = secondary_socket.send(from_headset::handshake{});
+		}
+		catch (const std::exception & e)
+		{
+			hello_error = e.what();
 		}
 
-		if (not confirmed)
+		if (hello_bytes == 0)
 		{
-			spdlog::info("Multipath: secondary path did not confirm, single link retained");
+			spdlog::info("Multipath: secondary path submitted no handshake to {}:{} ({}), single link retained",
+			             accept->server_address,
+			             accept->port,
+			             hello_error.empty() ? "nothing submitted" : hello_error);
 			_offered_local_address.clear();
 			return;
 		}
 
-		secondary = std::move(secondary_socket);
+		// The server answers as soon as its session loop reads this socket, and
+		// that loop cannot start before this handshake has finished, so waiting
+		// here for the answer would hold up the thing being waited on. Twenty
+		// seconds is far more than session setup needs, and an idle extra socket
+		// costs a descriptor and nothing else.
+		_multipath_pending_secondary = true;
+		_multipath_secondary_deadline = std::chrono::steady_clock::now() + 20s;
 		_multipath_mode = accept->mode;
-		_multipath_active = true;
-		spdlog::info("Multipath: secondary path up on {} port {} mode {}",
+		secondary = std::move(secondary_socket);
+		spdlog::info("Multipath: secondary socket up on {} port {} mode {}, awaiting its first delivery ({} handshake bytes submitted)",
 		             accept->server_address,
 		             accept->port,
-		             unsigned(accept->mode));
+		             unsigned(accept->mode),
+		             hello_bytes);
 	}
 	catch (const std::exception & e)
 	{
 		if (secondary)
 			secondary = decltype(secondary)(-1);
 		_multipath_active = false;
+		_multipath_pending_secondary = false;
 		_offered_local_address.clear();
 		spdlog::info("Multipath: secondary path unavailable ({}), single link retained", e.what());
 	}
+}
+
+bool wivrn_session::secondary_confirmation(const to_headset::packets & packet)
+{
+	if (not _multipath_pending_secondary or not std::holds_alternative<to_headset::handshake>(packet))
+		return false;
+
+	// Arrival is the only evidence that counts: the path carries traffic in both
+	// directions now, so the scheduler and the receiver tracker may use it.
+	_multipath_pending_secondary = false;
+	_multipath_active = true;
+	spdlog::info("Multipath: secondary path confirmed by a delivery on it, mode {}", unsigned(_multipath_mode));
+	return true;
+}
+
+void wivrn_session::multipath_secondary_timeout()
+{
+	_multipath_pending_secondary = false;
+	if (secondary)
+		secondary = decltype(secondary)(-1);
+	spdlog::info("Multipath: nothing arrived on the secondary socket, single link retained");
 }

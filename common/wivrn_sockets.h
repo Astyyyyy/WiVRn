@@ -129,6 +129,9 @@ public:
 	void unsubscribe_multicast(in6_addr address);
 	void set_receive_buffer_size(int size);
 	void set_send_buffer_size(int size);
+	// AF_INET6 sockets inherit dual-stack from /proc/sys/net/ipv6/bindv6only, so an
+	// IPv4 peer is unreachable when a host sets that to 1. Say what is required.
+	void set_v6only(bool enable);
 	void set_tos(int type_of_service);
 	void set_nonblocking(bool enable);
 	uint16_t local_port() const;

@@ -80,7 +80,9 @@ private:
 	std::mutex _video_send_mutex;
 	std::array<multipath::nack, 2> _multipath_nacks{};
 	uint8_t _multipath_nack_count = 0;
-	bool _multipath_active = false;
+	// Read by the encoder threads without the send lock, and set from the
+	// session thread as soon as the secondary path is confirmed.
+	std::atomic<bool> _multipath_active{false};
 	// Published for the lock-free senders of non-video stream packets: -1 none,
 	// 0 primary, 1 secondary. Updated where the scheduler state is updated.
 	std::atomic<int8_t> _uplink_path_index{-1};
@@ -111,6 +113,24 @@ private:
 	// the offer can arrive while the handshake itself is still being checked.
 	std::optional<from_headset::multipath_offer> _multipath_early_offer;
 
+	// Secondary bring-up finishes after the session is live: the headset only
+	// introduces itself on the secondary socket once it has the accept, and the
+	// accept reaches it in the same batch as the handshake that starts the
+	// session. A blocking wait here therefore runs out before the answer can
+	// exist, so confirmation is completed from the session poll loop instead.
+	struct multipath_secondary_pending
+	{
+		sockaddr_in6 peer{};
+		std::string describe; // server endpoint the headset was told to reach
+		std::string peer_seen; // first source address seen on the socket
+		std::string first_error;
+		std::chrono::steady_clock::time_point deadline{};
+		int datagrams = 0;
+		int peer_mismatch = 0;
+		int unusable = 0;
+	};
+	std::optional<multipath_secondary_pending> _multipath_secondary;
+
 	const shard_template * find_template(multipath::shard_key key) const;
 	void remember_template(const to_headset::video_stream_data_shard & shard);
 	to_headset::video_stream_data_shard shard_from_cache(const multipath::shard_cache::entry & entry) const;
@@ -139,6 +159,11 @@ private:
 	void multipath_flush_pending(udp_batch_result & result, std::chrono::steady_clock::time_point now, bool allow_blocking);
 	void multipath_flush_retransmissions(udp_batch_result & result, std::chrono::steady_clock::time_point now);
 	void multipath_disable(const char * reason);
+	// Secondary socket traffic after the accept: confirm the headset on it, or
+	// give up and keep the session single-link. Never throws.
+	void multipath_poll_secondary();
+	void multipath_confirm_secondary(const sockaddr_in6 & peer_address);
+	void multipath_abandon_secondary(const char * reason);
 
 public:
 	wivrn_connection(std::stop_token stop_token, encryption_state state, std::string pin, TCP && tcp);
@@ -267,6 +292,14 @@ public:
 	template <typename T>
 	int poll(T && visitor, int timeout)
 	{
+		// Before the descriptors are collected: giving up closes the socket, and
+		// a descriptor captured here would then report an error on a closed one.
+		// Secondary bring-up is finished here so it cannot hold up the session
+		// handshake; while it is outstanding, traffic on that socket is not
+		// session traffic, and this check needs no syscall.
+		if (_multipath_secondary && std::chrono::steady_clock::now() >= _multipath_secondary->deadline)
+			multipath_abandon_secondary("no handshake on the secondary socket");
+
 		pollfd fds[4] = {};
 		fds[0].events = POLLIN;
 		fds[0].fd = stream.get_fd();
@@ -281,8 +314,11 @@ public:
 
 		while (auto packet = stream.receive_pending())
 			std::visit(std::forward<T>(visitor), std::move(*packet));
-		while (auto packet = secondary.receive_pending())
-			std::visit(std::forward<T>(visitor), std::move(*packet));
+		if (not _multipath_secondary)
+		{
+			while (auto packet = secondary.receive_pending())
+				std::visit(std::forward<T>(visitor), std::move(*packet));
+		}
 		while (auto packet = control.receive_pending())
 			std::visit(std::forward<T>(visitor), std::move(*packet));
 
@@ -312,9 +348,14 @@ public:
 
 		if (fds[3].revents & POLLIN)
 		{
-			auto packet = secondary.receive();
-			if (packet)
-				std::visit(std::forward<T>(visitor), std::move(*packet));
+			if (_multipath_secondary)
+				multipath_poll_secondary();
+			else
+			{
+				auto packet = secondary.receive();
+				if (packet)
+					std::visit(std::forward<T>(visitor), std::move(*packet));
+			}
 		}
 
 		if (fds[1].revents & POLLIN)
