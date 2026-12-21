@@ -32,6 +32,7 @@
 #include <linux/ipv6.h>
 #include <net/if.h>
 #include <netinet/ip.h>
+#include <cstring>
 #include <poll.h>
 #include <spdlog/spdlog.h>
 #include <stdexcept>
@@ -360,7 +361,11 @@ void wivrn_session::multipath_finish()
 				return;
 			}
 		}
-		const auto accept_deadline = std::chrono::steady_clock::now() + 1s;
+		// The server allows two seconds for the whole secondary bring-up, so do
+		// not give up on its answer before it has had a chance to send one.
+		const auto accept_deadline = std::chrono::steady_clock::now() + 3s;
+		int accept_polls = 0;
+		int accept_readable = 0;
 		while (not accept && not timed_out(accept_deadline))
 		{
 			pollfd pfd{control.get_fd(), POLLIN, 0};
@@ -369,10 +374,18 @@ void wivrn_session::multipath_finish()
 			{
 				if (errno == EINTR)
 					continue;
+				spdlog::info("Multipath: control socket unusable while waiting for the secondary answer ({}), single link retained",
+				             std::strerror(errno));
+				_offered_local_address.clear();
 				return;
 			}
 			if (not (pfd.revents & POLLIN))
+			{
+				++accept_polls;
 				continue;
+			}
+			++accept_polls;
+			++accept_readable;
 
 			while (auto packet = control.receive_pending())
 			{
@@ -394,7 +407,8 @@ void wivrn_session::multipath_finish()
 
 		if (not accept)
 		{
-			spdlog::info("Multipath: no answer for the secondary endpoint, single link retained");
+			spdlog::info("Multipath: no answer for the secondary endpoint after {} readable of {} control polls, single link retained",
+			             accept_readable, accept_polls);
 			_offered_local_address.clear();
 			return;
 		}

@@ -28,6 +28,7 @@
 #include <algorithm>
 #include <arpa/inet.h>
 #include <charconv>
+#include <ctime>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -46,7 +47,16 @@ namespace
 // both.
 void multipath_log(std::string_view message)
 {
-	std::fprintf(stderr, "[multipath] %.*s\n", unsigned(message.size()), message.data());
+	// Negotiation and scheduling decisions are only diagnosable if the log says
+	// when they happened: the client's endpoint deadlines are in seconds.
+	const auto now = std::chrono::system_clock::now();
+	const std::time_t seconds = std::chrono::system_clock::to_time_t(now);
+	const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() % 1000;
+	std::tm local{};
+	localtime_r(&seconds, &local);
+	char stamp[16];
+	std::strftime(stamp, sizeof(stamp), "%H:%M:%S", &local);
+	std::fprintf(stderr, "[multipath] %s.%03d %.*s\n", stamp, int(ms), unsigned(message.size()), message.data());
 	fflush(stderr);
 }
 } // namespace
@@ -535,6 +545,7 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 		        .port = port,
 		        .mode = static_cast<uint8_t>(_multipath_config->mode),
 		});
+		multipath_log("accept sent on " + offer.interface_name + " server=" + selected->address + " port=" + std::to_string(port));
 
 		const auto peer = multipath::parse_address(offer.address);
 		if (not peer)
