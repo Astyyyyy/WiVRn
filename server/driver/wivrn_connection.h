@@ -122,7 +122,9 @@ private:
 	// Secondary endpoint negotiation on the session-bound control socket, plus
 	// the nonblocking per-path submission machinery used by send_video_batch.
 	void multipath_configure();
-	void multipath_negotiate(std::stop_token stop_token, const std::function<void()> & tick, const sockaddr_in6 & server_address);
+	// Returns a control packet consumed while waiting for the offer, if any; the
+	// caller must treat it as normal session traffic rather than lose it.
+	std::optional<from_headset::packets> multipath_negotiate(std::stop_token stop_token, const std::function<void()> & tick, const sockaddr_in6 & server_address);
 	void send_video_batch_multipath(std::span<to_headset::video_stream_data_shard> shards, udp_batch_result & result, std::chrono::steady_clock::time_point now);
 	void multipath_flush_pending(udp_batch_result & result, std::chrono::steady_clock::time_point now, bool allow_blocking);
 	void multipath_flush_retransmissions(udp_batch_result & result, std::chrono::steady_clock::time_point now);
@@ -241,15 +243,21 @@ public:
 	template <typename T>
 	int poll(T && visitor, int timeout)
 	{
-		pollfd fds[3] = {};
+		pollfd fds[4] = {};
 		fds[0].events = POLLIN;
 		fds[0].fd = stream.get_fd();
 		fds[1].events = POLLIN;
 		fds[1].fd = control.get_fd();
 		fds[2].fd = wivrn_ipc_socket_monado->get_fd();
 		fds[2].events = POLLIN;
+		// -1 when multipath is off: poll() ignores that entry, so single-link
+		// sessions behave exactly as before.
+		fds[3].events = POLLIN;
+		fds[3].fd = secondary.get_fd();
 
 		while (auto packet = stream.receive_pending())
+			std::visit(std::forward<T>(visitor), std::move(*packet));
+		while (auto packet = secondary.receive_pending())
 			std::visit(std::forward<T>(visitor), std::move(*packet));
 		while (auto packet = control.receive_pending())
 			std::visit(std::forward<T>(visitor), std::move(*packet));
@@ -267,9 +275,20 @@ public:
 		if (fds[2].revents & (POLLHUP | POLLERR))
 			throw std::runtime_error("Error on IPC socket");
 
+		// A broken secondary path costs bandwidth, not the session.
+		if (fds[3].revents & (POLLHUP | POLLERR))
+			multipath_disable("secondary socket error");
+
 		if (fds[0].revents & POLLIN)
 		{
 			auto packet = stream.receive();
+			if (packet)
+				std::visit(std::forward<T>(visitor), std::move(*packet));
+		}
+
+		if (fds[3].revents & POLLIN)
+		{
+			auto packet = secondary.receive();
 			if (packet)
 				std::visit(std::forward<T>(visitor), std::move(*packet));
 		}

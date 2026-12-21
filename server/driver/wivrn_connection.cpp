@@ -40,6 +40,17 @@
 #include <variant>
 
 using namespace std::chrono_literals;
+namespace
+{
+// Used by the session setup path as well as by negotiation, so it lives above
+// both.
+void multipath_log(std::string_view message)
+{
+	std::fprintf(stderr, "[multipath] %.*s\n", unsigned(message.size()), message.data());
+	fflush(stderr);
+}
+} // namespace
+
 // Experimental cap for the connected UDP stream, not the TCP control socket.
 // Linux fq enforces this rate without sleeping in the encoder thread.
 static void configure_stream_pacing(int fd)
@@ -316,9 +327,29 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 	// Secondary endpoint negotiation happens on the session-bound control
 	// socket before the session goes live, so a failure can never interrupt a
 	// running stream; it just leaves the session single-link.
-	multipath_negotiate(stop_token, tick, server_address);
+	auto early_packet = multipath_negotiate(stop_token, tick, server_address);
 
-	info_packet = std::get<from_headset::headset_info_packet>(receive(10s).first);
+	if (early_packet and std::holds_alternative<from_headset::headset_info_packet>(*early_packet))
+	{
+		info_packet = std::get<from_headset::headset_info_packet>(std::move(*early_packet));
+	}
+	else
+	{
+		// An offer can arrive here when the client is slow to send it. Skipping
+		// it keeps the session working with a multipath headset and a server
+		// configured with WIVRN_MULTIPATH=off.
+		while (true)
+		{
+			auto packet = receive(10s).first;
+			if (std::holds_alternative<from_headset::multipath_offer>(packet))
+			{
+				multipath_log("ignoring a secondary offer received after the handshake");
+				continue;
+			}
+			info_packet = std::get<from_headset::headset_info_packet>(std::move(packet));
+			break;
+		}
+	}
 
 	active = true;
 
@@ -378,12 +409,6 @@ namespace
 constexpr std::chrono::milliseconds multipath_offer_wait{1000};
 constexpr std::chrono::milliseconds multipath_secondary_wait{2000};
 
-void multipath_log(std::string_view message)
-{
-	std::fprintf(stderr, "[multipath] %.*s\n", unsigned(message.size()), message.data());
-	fflush(stderr);
-}
-
 uint64_t shard_wire_bytes(const wivrn::to_headset::video_stream_data_shard & shard)
 {
 	// Variant index byte, the serialized shard, and the 8 byte IV the socket prepends.
@@ -404,14 +429,14 @@ void wivrn::wivrn_connection::multipath_configure()
 	_multipath_scheduler->note_path_up(multipath::primary);
 }
 
-void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
-                                                  const std::function<void()> & tick,
-                                                  const sockaddr_in6 & server_address)
+std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
+                                                                                  const std::function<void()> & tick,
+                                                                                  const sockaddr_in6 & server_address)
 {
 	if (not _multipath_config or _multipath_config->mode == multipath::mode::off)
-		return;
+		return {};
 	if (not stream)
-		return;
+		return {};
 
 	try
 	{
@@ -420,7 +445,7 @@ void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
 		while (std::chrono::steady_clock::now() < offer_deadline)
 		{
 			if (stop_token.stop_requested())
-				return;
+				return {};
 			tick();
 
 			pollfd pfd{control.get_fd(), POLLIN, 0};
@@ -429,7 +454,7 @@ void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
 			{
 				if (errno == EINTR)
 					continue;
-				return;
+				return {};
 			}
 			if (not (pfd.revents & POLLIN))
 				continue;
@@ -445,17 +470,18 @@ void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
 				offer.ipv4 = offer.address.find(':') == std::string::npos;
 				break;
 			}
-			// Any other packet is the normal handshake traffic; the caller's
-			// receive loop will not see it again, so stop negotiating instead
-			// of guessing.
-			multipath_log("unexpected control packet before the offer; staying single-link");
-			return;
+			// A headset that does not speak multipath goes straight to its
+			// information packet. Hand it back to the caller: losing it would
+			// fail the session, which must never happen because of this
+			// optional feature.
+			multipath_log("no secondary offer before this control packet; staying single-link");
+			return packets;
 		}
 
 		if (offer.address.empty())
 		{
 			multipath_log("no secondary endpoint offered; single link retained");
-			return;
+			return {};
 		}
 
 		const std::string primary_local = multipath::address_to_text(server_address);
@@ -465,7 +491,7 @@ void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
 		{
 			control.send(to_headset::multipath_reject{.reason = "no server address on the offered link"});
 			multipath_log("offer " + offer.interface_name + " " + offer.address + " has no matching server address");
-			return;
+			return {};
 		}
 
 		secondary = decltype(secondary)();
@@ -492,7 +518,7 @@ void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
 		{
 			secondary = decltype(secondary)(-1);
 			control.send(to_headset::multipath_reject{.reason = "unparsable offer address"});
-			return;
+			return {};
 		}
 
 		// The headset must introduce itself on the secondary socket, from the
@@ -541,7 +567,7 @@ void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
 			secondary = decltype(secondary)(-1);
 			control.send(to_headset::multipath_reject{.reason = "no handshake on the secondary socket"});
 			multipath_log("secondary path timed out; single link retained");
-			return;
+			return {};
 		}
 
 		secondary.connect(peer_address);
@@ -566,6 +592,7 @@ void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
 		_multipath_active = false;
 		multipath_log(std::string("negotiation failed: ") + e.what() + "; single link retained");
 	}
+	return {};
 }
 
 void wivrn::wivrn_connection::multipath_disable(const char * reason)

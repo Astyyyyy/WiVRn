@@ -20,6 +20,8 @@
 #include "wivrn_client.h"
 #include "application.h"
 #include "protocol_version.h"
+#include "wivrn_multipath.h"
+#include "wivrn_multipath_endpoint.h"
 #include "secrets.h"
 #include "smp.h"
 #include "spdlog/common.h"
@@ -67,6 +69,48 @@ auto & port(sockaddr_in & sa)
 auto & port(sockaddr_in6 & sa)
 {
 	return sa.sin6_port;
+}
+
+// Textual local address of the socket carrying the session, so its link is not
+// offered as a second path that would just be the same path again.
+std::optional<std::string> socket_local_address(int fd)
+{
+	sockaddr_storage storage{};
+	socklen_t length = sizeof(storage);
+	if (::getsockname(fd, reinterpret_cast<sockaddr *>(&storage), &length) < 0)
+		return {};
+
+	char buffer[INET6_ADDRSTRLEN]{};
+	if (storage.ss_family == AF_INET6)
+	{
+		const auto * sin = reinterpret_cast<const sockaddr_in6 *>(&storage);
+		if (!inet_ntop(AF_INET6, &sin->sin6_addr, buffer, sizeof(buffer)))
+			return {};
+		return std::string(buffer);
+	}
+	if (storage.ss_family == AF_INET)
+	{
+		const auto * sin = reinterpret_cast<const sockaddr_in *>(&storage);
+		if (!inet_ntop(AF_INET, &sin->sin_addr, buffer, sizeof(buffer)))
+			return {};
+		return std::string(buffer);
+	}
+	return {};
+}
+
+// The client only needs an on/off switch; the scheduling parameters live on the
+// server, which is the side that schedules the stream.
+bool multipath_client_enabled()
+{
+	try
+	{
+		return wivrn::multipath::config::from_env().mode != wivrn::multipath::mode::off;
+	}
+	catch (const std::exception & e)
+	{
+		spdlog::warn("Ignoring invalid multipath configuration: {}", e.what());
+		return false;
+	}
 }
 } // namespace
 
@@ -182,6 +226,11 @@ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_ke
 				stream = decltype(stream)();
 
 				stream.set_aes_key_and_ivs(s.stream_key, s.stream_iv_header_to_headset, s.stream_iv_header_from_headset);
+				_stream_keys = stream_key_material{
+				        .key = s.stream_key,
+				        .receive_iv_header = s.stream_iv_header_to_headset,
+				        .send_iv_header = s.stream_iv_header_from_headset,
+				};
 				port(address) = htons(h.stream_port);
 				stream.connect(address);
 				init_stream(stream);
@@ -198,6 +247,12 @@ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_ke
 			throw std::runtime_error(_("Incompatible server version"));
 	}
 
+	// The offer must precede the stream handshake so the server can read it on
+	// the control socket while it is still setting the session up. A failure
+	// here leaves the session single-link, exactly as before this feature.
+	if (stream && multipath_client_enabled())
+		send_multipath_offer();
+
 	// may be on control socket if forced TCP
 	send_stream(from_headset::handshake{});
 
@@ -207,6 +262,7 @@ void wivrn_session::handshake(T address, bool tcp_only, crypto::key & headset_ke
 	{
 		if (poll([](const auto && packet) { return std::is_same_v<std::remove_cvref_t<decltype(packet)>, to_headset::handshake>; }, 100ms))
 		{
+			multipath_finish();
 			return;
 		}
 
@@ -244,5 +300,166 @@ wivrn_session::wivrn_session(sockaddr_in address, bool tcp_only, crypto::key & h
 	catch (std::exception & e)
 	{
 		throw handshake_error{e.what()};
+	}
+}
+
+void wivrn_session::send_multipath_offer()
+{
+	try
+	{
+		const auto primary_local = socket_local_address(control.get_fd());
+
+		for (const auto & endpoint: multipath::enumerate_endpoints())
+		{
+			// The link already carrying the session is not a second path, and
+			// the server rejects such an offer anyway.
+			if (primary_local && multipath::same_link(*primary_local, endpoint.address, endpoint.prefix_length))
+				continue;
+
+			_offered_local_address = endpoint.address;
+			send_control(from_headset::multipath_offer{
+			        .interface_name = endpoint.interface_name,
+			        .local_address = endpoint.address,
+			        .prefix_length = endpoint.prefix_length,
+			});
+			spdlog::info("Multipath: offering {} ({})", endpoint.interface_name, endpoint.address);
+			return;
+		}
+
+		spdlog::info("Multipath: no second usable endpoint, staying single-link");
+	}
+	catch (const std::exception & e)
+	{
+		_offered_local_address.clear();
+		spdlog::info("Multipath: offer failed ({}), staying single-link", e.what());
+	}
+}
+
+void wivrn_session::multipath_finish()
+{
+	if (_offered_local_address.empty())
+		return;
+
+	auto timed_out = [](std::chrono::steady_clock::time_point deadline) {
+		return std::chrono::steady_clock::now() >= deadline;
+	};
+
+	try
+	{
+		std::optional<to_headset::multipath_accept> accept;
+		const auto accept_deadline = std::chrono::steady_clock::now() + 1s;
+		while (not accept && not timed_out(accept_deadline))
+		{
+			pollfd pfd{control.get_fd(), POLLIN, 0};
+			int r = ::poll(&pfd, 1, 100);
+			if (r < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				return;
+			}
+			if (not (pfd.revents & POLLIN))
+				continue;
+
+			while (auto packet = control.receive_pending())
+			{
+				if (auto * accepted = std::get_if<to_headset::multipath_accept>(&*packet))
+				{
+					accept = *accepted;
+					break;
+				}
+				if (auto * rejected = std::get_if<to_headset::multipath_reject>(&*packet))
+				{
+					spdlog::info("Multipath: server rejected the secondary path ({}), single link retained", rejected->reason);
+					_offered_local_address.clear();
+					return;
+				}
+				// Anything else belongs to the session; do not swallow it.
+				_control_backlog.push_back(std::move(*packet));
+			}
+		}
+
+		if (not accept)
+		{
+			spdlog::info("Multipath: no answer for the secondary endpoint, single link retained");
+			_offered_local_address.clear();
+			return;
+		}
+
+		const auto server_endpoint = multipath::parse_address(accept->server_address);
+		const auto local_endpoint = multipath::parse_address(_offered_local_address);
+		if (not server_endpoint or not local_endpoint or accept->port == 0)
+		{
+			spdlog::info("Multipath: unusable secondary endpoint, single link retained");
+			_offered_local_address.clear();
+			return;
+		}
+
+		auto secondary_socket = decltype(secondary)();
+		init_stream(secondary_socket);
+		secondary_socket.set_send_buffer_size(1024 * 1024 * 5);
+
+		// Bound to the offered address so the server can attribute the
+		// datagrams to this session, and so the path really is the offered one.
+		auto bind_address = *local_endpoint;
+		bind_address.sin6_port = 0;
+		secondary_socket.bind(bind_address);
+
+		if (_stream_keys)
+			secondary_socket.set_aes_key_and_ivs(_stream_keys->key,
+			                                     _stream_keys->receive_iv_header,
+			                                     _stream_keys->send_iv_header);
+
+		auto server_address = *server_endpoint;
+		server_address.sin6_port = htons(accept->port);
+		secondary_socket.connect(server_address);
+		secondary_socket.send(from_headset::handshake{});
+
+		// The server answers on the secondary socket; only a reply there proves
+		// that the new path is usable end to end.
+		bool confirmed = false;
+		const auto confirm_deadline = std::chrono::steady_clock::now() + 1s;
+		while (not confirmed && not timed_out(confirm_deadline))
+		{
+			pollfd pfd{secondary_socket.get_fd(), POLLIN, 0};
+			int r = ::poll(&pfd, 1, 100);
+			if (r < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if (not (pfd.revents & POLLIN))
+				continue;
+
+			while (auto packet = secondary_socket.receive_pending())
+			{
+				if (std::holds_alternative<to_headset::handshake>(*packet))
+					confirmed = true;
+			}
+		}
+
+		if (not confirmed)
+		{
+			spdlog::info("Multipath: secondary path did not confirm, single link retained");
+			_offered_local_address.clear();
+			return;
+		}
+
+		secondary = std::move(secondary_socket);
+		_multipath_mode = accept->mode;
+		_multipath_active = true;
+		spdlog::info("Multipath: secondary path up on {} port {} mode {}",
+		             accept->server_address,
+		             accept->port,
+		             unsigned(accept->mode));
+	}
+	catch (const std::exception & e)
+	{
+		if (secondary)
+			secondary = decltype(secondary)(-1);
+		_multipath_active = false;
+		_offered_local_address.clear();
+		spdlog::info("Multipath: secondary path unavailable ({}), single link retained", e.what());
 	}
 }

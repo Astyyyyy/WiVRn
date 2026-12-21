@@ -20,10 +20,17 @@
 #pragma once
 
 #include "crypto.h"
+#include "wivrn_multipath.h"
 #include "wivrn_packets.h"
 #include "wivrn_sockets.h"
+#include <array>
+#include <atomic>
 #include <chrono>
+#include <optional>
 #include <poll.h>
+#include <string>
+#include <variant>
+#include <vector>
 
 using namespace wivrn;
 
@@ -45,6 +52,34 @@ public:
 private:
 	control_socket_t control;
 	stream_socket_t stream;
+	// Secondary path socket, -1 when multipath is not active. Single-link
+	// operation is unchanged whenever this socket is absent.
+	stream_socket_t secondary{-1};
+
+	// Stream AES material is needed a second time to bring the secondary socket
+	// up with the same keys the primary path uses.
+	struct stream_key_material
+	{
+		std::array<uint8_t, 16> key;
+		std::array<uint8_t, 8> receive_iv_header;
+		std::array<uint8_t, 8> send_iv_header;
+	};
+	std::optional<stream_key_material> _stream_keys;
+
+	// Interface and address offered for the secondary path, kept so the socket
+	// can be bound to it once the server answers.
+	std::string _offered_local_address;
+	uint8_t _multipath_mode = 0;
+	bool _multipath_active = false;
+	// Packets read while waiting for the secondary answer: the control socket is
+	// shared, so nothing may be swallowed.
+	std::vector<to_headset::packets> _control_backlog;
+	// -1 keeps the primary socket; the receiver chooses this from delivery
+	// evidence, not from what the sender decided.
+	std::atomic<int8_t> _uplink_path{-1};
+
+	void send_multipath_offer();
+	void multipath_finish();
 
 	std::atomic<uint64_t> bytes_sent_ = 0;
 	std::atomic<uint64_t> bytes_received_ = 0;
@@ -66,26 +101,63 @@ public:
 		bytes_sent_ += control.send(std::forward<T>(packet));
 	}
 
+	bool use_secondary() const
+	{
+		return _multipath_active && secondary && _uplink_path.load() == static_cast<int8_t>(multipath::secondary);
+	}
+
 	template <typename T>
 	void send_stream(T && packet)
 	{
-		if (stream)
+		if (use_secondary())
+			bytes_sent_ += secondary.send(std::forward<T>(packet));
+		else if (stream)
 			bytes_sent_ += stream.send(std::forward<T>(packet));
 		else
 			bytes_sent_ += control.send(std::forward<T>(packet));
 	}
 
+	// Pre-serialized batches (tracking and friends) follow the same choice.
+	size_t send_stream(std::span<serialization_packet> packets)
+	{
+		if (use_secondary())
+			return bytes_sent_ += secondary.send_many_raw(packets);
+		if (stream)
+			return bytes_sent_ += stream.send_many_raw(packets);
+		return bytes_sent_ += control.send_many_raw(packets);
+	}
+
 	template <typename T>
 	int poll(T && visitor, std::chrono::milliseconds timeout)
 	{
-		pollfd fds[2] = {};
+		pollfd fds[3] = {};
 		fds[0].events = POLLIN;
 		fds[0].fd = stream.get_fd();
 		fds[1].events = POLLIN;
 		fds[1].fd = control.get_fd();
+		fds[2].events = POLLIN;
+		fds[2].fd = secondary ? secondary.get_fd() : -1;
 
-		while (auto packet = stream.receive_pending(&bytes_received_))
-			std::visit(std::forward<T>(visitor), std::move(*packet));
+		if (not _control_backlog.empty())
+		{
+			for (auto & packet: _control_backlog)
+				std::visit(std::forward<T>(visitor), std::move(packet));
+			_control_backlog.clear();
+		}
+
+		// The receive path is recorded so shard delivery, duplication and
+		// reordering can be attributed to the path that carried them.
+		{
+			multipath::path_scope scope(multipath::primary);
+			while (auto packet = stream.receive_pending(&bytes_received_))
+				std::visit(std::forward<T>(visitor), std::move(*packet));
+		}
+		if (secondary)
+		{
+			multipath::path_scope scope(multipath::secondary);
+			while (auto packet = secondary.receive_pending(&bytes_received_))
+				std::visit(std::forward<T>(visitor), std::move(*packet));
+		}
 		while (auto packet = control.receive_pending(&bytes_received_))
 			std::visit(std::forward<T>(visitor), std::move(*packet));
 
@@ -99,13 +171,23 @@ public:
 		if (fds[1].revents & (POLLHUP | POLLERR))
 			throw std::runtime_error("Error on control socket");
 
+		if (fds[2].revents & (POLLHUP | POLLERR))
+			throw std::runtime_error("Error on secondary stream socket");
+
 		if (fds[0].revents & POLLIN)
 		{
+			multipath::path_scope scope(multipath::primary);
 			auto packet = stream.receive(&bytes_received_);
 			if (packet)
-			{
 				std::visit(std::forward<T>(visitor), std::move(*packet));
-			}
+		}
+
+		if (fds[2].revents & POLLIN)
+		{
+			multipath::path_scope scope(multipath::secondary);
+			auto packet = secondary.receive(&bytes_received_);
+			if (packet)
+				std::visit(std::forward<T>(visitor), std::move(*packet));
 		}
 
 		if (fds[1].revents & POLLIN)
@@ -116,6 +198,42 @@ public:
 		}
 
 		return r;
+	}
+
+	// Multipath is additive: without these, the client behaves exactly as before.
+	bool multipath_active() const
+	{
+		return _multipath_active;
+	}
+
+	// Mode selected by the server: 0 off, 1 adaptive, 2 fixed split, 3 full
+	// redundancy (see wivrn::multipath::mode).
+	uint8_t multipath_mode() const
+	{
+		return _multipath_mode;
+	}
+
+	void set_uplink_path(int8_t path_index)
+	{
+		_uplink_path.store(path_index);
+	}
+
+	int8_t uplink_path() const
+	{
+		return _uplink_path.load();
+	}
+
+	bool send_multipath_feedback(const from_headset::multipath_feedback & packet)
+	{
+		try
+		{
+			send_control(packet);
+			return true;
+		}
+		catch (std::exception &)
+		{
+			return false;
+		}
 	}
 
 	uint64_t bytes_received() const
