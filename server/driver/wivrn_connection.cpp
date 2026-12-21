@@ -1101,7 +1101,12 @@ size_t wivrn::wivrn_connection::submit_cached(wivrn::multipath::path_index path,
 		decltype(stream)::serialize(packets.back(), views.back());
 	}
 
+	// The submit call is timed so measured submission delay can be told apart
+	// from the pacing penalty, which is only a projection.
+	const auto send_started = std::chrono::steady_clock::now();
 	auto sub = socket->send_many_counted(std::span(packets), blocking ? 0 : MSG_DONTWAIT);
+	const auto send_returned = std::chrono::steady_clock::now();
+	_multipath_scheduler->note_send_observed(path, uint64_t((send_returned - send_started) / std::chrono::microseconds(1)), send_returned);
 	_multipath_scheduler->note_submitted(path, sub.bytes, now);
 	// Retirement needs the frame the bytes belong to, and a flush of the
 	// pending cache can span several frames.
@@ -1309,7 +1314,10 @@ void wivrn::wivrn_connection::send_video_batch_multipath(std::span<to_headset::v
 			continue; // stays pending in the cache and goes out on the primary
 
 		auto socket = p == multipath::primary ? static_cast<UDP *>(&stream) : static_cast<UDP *>(&secondary);
+		const auto send_started = std::chrono::steady_clock::now();
 		auto sub = socket->send_many_counted(std::span(packets[p]), MSG_DONTWAIT);
+		const auto send_returned = std::chrono::steady_clock::now();
+		sched.note_send_observed(multipath::path_index(p), uint64_t((send_returned - send_started) / std::chrono::microseconds(1)), send_returned);
 		sched.note_submitted(multipath::path_index(p), sub.bytes, now);
 		sched.note_frame_bytes(multipath::path_index(p), shards.front().frame_idx, sub.bytes);
 

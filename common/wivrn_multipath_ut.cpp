@@ -1100,6 +1100,158 @@ void test_endpoint_enumeration()
         CHECK(interface_priority(endpoints[i - 1].interface_name) <= interface_priority(endpoints[i].interface_name));
 }
 
+void test_sample_window_percentiles()
+{
+    named_case c("sample_window_percentiles");
+    sample_window w;
+    CHECK_EQ(w.percentile().count, uint64_t(0));
+
+    // More samples than the window holds: only the newest ones count, so the
+    // memory is bounded and the percentiles describe recent behaviour.
+    for (uint64_t i = 1; i <= 1000; ++i)
+        w.note(i);
+    const auto s = w.percentile();
+    CHECK_EQ(s.count, uint64_t(sample_window::capacity));
+    // Window holds 489..1000; nearest-rank index round(q*(n-1)) over it.
+    CHECK_EQ(s.p50, uint64_t(489 + 256));
+    CHECK_EQ(s.p95, uint64_t(489 + 485));
+    CHECK_EQ(s.p99, uint64_t(489 + 506));
+    CHECK_EQ(s.max, uint64_t(1000));
+
+    w.clear();
+    CHECK_EQ(w.percentile().count, uint64_t(0));
+}
+
+void test_receiver_measures_assembly_spread()
+{
+    named_case c("receiver_measures_assembly_spread");
+    delivery_tracker tracker;
+    tracker.set_deadline_threshold_us(8'000);
+
+    // Frame 7 completes 5 ms after its first shard: inside the target.
+    tracker.record(primary, 1400, false, false, 7, false, at_us(0));
+    tracker.record(secondary, 1400, false, false, 7, false, at_us(3'000));
+    tracker.record(primary, 1400, false, true, 7, true, at_us(5'000));
+
+    // Frame 8 takes 20 ms to assemble: a deadline miss by the transport's own
+    // target, and the reordering it needed is counted on the path that brought
+    // the completing shard.
+    tracker.record(primary, 1400, false, false, 8, false, at_us(10'000));
+    tracker.record(secondary, 1400, false, false, 8, false, at_us(25'000));
+    tracker.record(secondary, 1400, false, true, 8, true, at_us(30'000));
+
+    auto stats = tracker.spread_stats();
+    CHECK_EQ(stats.spread_frames, uint64_t(2));
+    CHECK_EQ(stats.late_frames, uint64_t(1));
+    CHECK_EQ(stats.spread.max, uint64_t(20'000));
+    CHECK_EQ(stats.spread.count, uint64_t(2));
+
+    // The client also calls note_frame_complete when the assembled frame has no
+    // gap; that must not sample the same completion twice.
+    tracker.note_frame_complete(secondary, 8, at_us(31'000));
+    CHECK_EQ(tracker.spread_stats().spread_frames, uint64_t(2));
+
+    // A duplicate arriving after the frame is complete does not extend the
+    // spread of a frame that is already sampled.
+    tracker.record(primary, 1400, true, false, 8, false, at_us(80'000));
+    CHECK_EQ(tracker.spread_stats().spread.max, uint64_t(20'000));
+
+    // Without a receive time nothing is sampled, and nothing is invented.
+    delivery_tracker blind;
+    blind.record(primary, 1400, false, false, 1, true);
+    CHECK_EQ(blind.spread_stats().spread_frames, uint64_t(0));
+    CHECK_EQ(blind.spread_stats().spread.count, uint64_t(0));
+}
+
+void test_measured_submission_delay_is_separate_from_the_penalty()
+{
+    named_case c("measured_submission_delay_is_separate_from_the_penalty");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+
+    sched.note_send_observed(primary, 120, at_us(0));
+    sched.note_send_observed(primary, 300, at_us(2'000));
+
+    const auto & s = sched.state(primary);
+    const auto send = s.send_call_window.percentile();
+    const auto gap = s.send_gap_window.percentile();
+    CHECK_EQ(send.count, uint64_t(2));
+    CHECK_EQ(send.max, uint64_t(300));
+    // Only one interval is observable: the first submission has no predecessor.
+    CHECK_EQ(gap.count, uint64_t(1));
+    CHECK_EQ(gap.p50, uint64_t(2'000));
+    // The pacing penalty stayed zero: nothing was submitted, so a reader can
+    // see that a measured delay here did not come from pacing charging debt.
+    CHECK_EQ(sched.pacing_penalty_us(primary), uint64_t(0));
+
+    // Path up clears the windows, so a reopened path is not judged on samples
+    // from before it went down.
+    sched.note_path_up(primary, cfg.initial_capacity_bps);
+    CHECK_EQ(sched.state(primary).send_call_window.percentile().count, uint64_t(0));
+    CHECK_EQ(sched.state(primary).send_gap_window.percentile().count, uint64_t(0));
+}
+
+void test_feedback_deadline_verdict_is_counted()
+{
+    named_case c("feedback_deadline_verdict_is_counted");
+    config cfg;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+
+    // Frame 9 misses its deadline (due at 5 ms, completion reported at 10 ms);
+    // frame 10 is reported while still inside its own.
+    sched.note_frame_submitted(9, primary, at_us(0));
+    sched.note_frame_deadline(0, 9, at_us(5'000));
+    sched.note_frame_submitted(10, primary, at_us(6'000));
+    sched.note_frame_deadline(0, 10, at_us(20'000));
+
+    // The first feedback only seeds the path's reference counters, so the two
+    // verdicts arrive with the second and third.
+    feedback seed;
+    seed.seq = 1;
+    sched.note_feedback(seed, at_us(9'000));
+
+    feedback fb;
+    fb.seq = 2;
+    fb.paths[0].has_last_frame = true;
+    fb.paths[0].last_frame_idx = 9;
+    sched.note_feedback(fb, at_us(10'000));
+
+    feedback fb2;
+    fb2.seq = 3;
+    fb2.paths[0].has_last_frame = true;
+    fb2.paths[0].last_frame_idx = 10;
+    sched.note_feedback(fb2, at_us(11'000));
+
+    const auto & s = sched.state(primary);
+    CHECK_EQ(s.deadline_samples, uint64_t(2));
+    CHECK_EQ(s.deadline_misses, uint64_t(1));
+    // The sample itself is recorded as a distribution, not only as an EWMA.
+    CHECK_EQ(s.latency_window.percentile().count, uint64_t(2));
+    CHECK(s.latency_window.percentile().max >= 5'000);
+    // A frame with no recorded deadline is not counted either way.
+    feedback fb3;
+    fb3.seq = 4;
+    fb3.paths[0].has_last_frame = true;
+    fb3.paths[0].last_frame_idx = 11;
+    sched.note_feedback(fb3, at_us(12'000));
+    CHECK_EQ(sched.state(primary).deadline_samples, uint64_t(2));
+}
+
+void test_state_line_reports_measured_distributions()
+{
+    named_case c("state_line_reports_measured_distributions");
+    config cfg;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+    sched.note_send_observed(primary, 90, at_us(0));
+    const auto line = sched.state_line();
+    for (const char * field: {"lat_p50=", "lat_p95=", "lat_p99=", "late_fb=", "send_p95=", "send_max=", "gap_p95="})
+        CHECK(line.find(field) != std::string::npos);
+}
+
 void test_address_canonicalization()
 {
     named_case c("address_canonicalization");
@@ -1519,6 +1671,11 @@ int main()
     test_secondary_endpoint_selection();
     test_endpoint_enumeration();
     test_address_canonicalization();
+    test_sample_window_percentiles();
+    test_receiver_measures_assembly_spread();
+    test_measured_submission_delay_is_separate_from_the_penalty();
+    test_feedback_deadline_verdict_is_counted();
+    test_state_line_reports_measured_distributions();
     test_receiver_uplink_selection();
 
     if (failures)

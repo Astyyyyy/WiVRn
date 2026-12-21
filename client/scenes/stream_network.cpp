@@ -51,8 +51,10 @@ void scenes::stream::multipath_configure()
 		selector_cfg.confirm_samples = cfg.uplink_confirm_samples;
 		_multipath_selector = wivrn::multipath::receiver_selector(selector_cfg);
 
-		spdlog::info("Multipath: receiver accounting active, feedback every {} us",
-		             cfg.feedback_interval_us);
+		_multipath_tracker.set_deadline_threshold_us(cfg.target_deadline_us);
+
+		spdlog::info("Multipath: receiver accounting active, feedback every {} us, deadline {} us",
+		             cfg.feedback_interval_us, cfg.target_deadline_us);
 	}
 	catch (const std::exception & e)
 	{
@@ -70,7 +72,7 @@ void scenes::stream::multipath_note_shard(wivrn::multipath::path_index path,
 	// A shard from a frame already decoded proves nothing about capacity, but it
 	// does prove the path is still delivering.
 	if (not report.dropped_old_frame)
-		_multipath_tracker.record(path, wire_bytes, report.duplicate, report.out_of_order, report.frame_idx, frame_complete);
+		_multipath_tracker.record(path, wire_bytes, report.duplicate, report.out_of_order, report.frame_idx, frame_complete, now);
 	_multipath_selector.note_arrival(path, wire_bytes, now);
 
 	if (not frame_complete || report.duplicate)
@@ -88,7 +90,7 @@ void scenes::stream::multipath_note_shard(wivrn::multipath::path_index path,
 		_multipath_tracker.note_missing(path, uint64_t(std::popcount(gap->bitmap)));
 	}
 	else
-		_multipath_tracker.note_frame_complete(path, report.frame_idx);
+		_multipath_tracker.note_frame_complete(path, report.frame_idx, now);
 }
 
 void scenes::stream::multipath_send_feedback()
@@ -116,6 +118,16 @@ void scenes::stream::multipath_send_feedback()
 			state += " p{" + std::to_string(c.delivered_shards) + "/" + std::to_string(c.delivered_bytes)
 			         + "B/dup" + std::to_string(c.duplicate_shards) + "/reorder" + std::to_string(c.reorder_events)
 			         + "/missing" + std::to_string(c.missing_shards) + "}";
+		// Assembly spread is measured entirely on this clock, so unlike the
+		// sender's turnaround sample it carries no feedback hop: it is the
+		// direct measure of what splitting a frame over two paths costs, and
+		// late/spread_frames is the deadline-miss rate against the transport's
+		// own target.
+		const auto spread = _multipath_tracker.spread_stats();
+		state += " spread{p50=" + std::to_string(spread.spread.p50) + "/p95=" + std::to_string(spread.spread.p95)
+		         + "/p99=" + std::to_string(spread.spread.p99) + "/max=" + std::to_string(spread.spread.max)
+		         + "us over " + std::to_string(spread.spread_frames) + " frames, late "
+		         + std::to_string(spread.late_frames) + "}";
 		state += " uplink=" + std::to_string(int(_multipath_selector.selected()));
 		spdlog::info("{}", state);
 	}

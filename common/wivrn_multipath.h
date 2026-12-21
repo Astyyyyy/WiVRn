@@ -94,6 +94,64 @@ inline mode mode_from_string(std::string_view s)
     throw std::invalid_argument("unknown multipath mode: " + std::string(s));
 }
 
+// Fixed-capacity window of measured samples, so the log line can report real
+// percentiles instead of another estimate, and a session lasting hours cannot
+// grow an allocation. Newest samples overwrite oldest; percentiles are
+// nearest-rank over the current window, which is what the offline analysis of
+// the same lines computes, so the two agree.
+class sample_window
+{
+  public:
+    static constexpr size_t capacity = 512;
+
+    struct stats
+    {
+        uint64_t count = 0;
+        uint64_t p50 = 0;
+        uint64_t p90 = 0;
+        uint64_t p95 = 0;
+        uint64_t p99 = 0;
+        uint64_t max = 0;
+    };
+
+    void note(uint64_t value)
+    {
+        _values[_next % capacity] = value;
+        ++_next;
+    }
+
+    void clear()
+    {
+        _next = 0;
+    }
+
+    stats percentile() const
+    {
+        stats s;
+        const size_t n = std::min<uint64_t>(_next, capacity);
+        s.count = n;
+        if (n == 0)
+            return s;
+        std::array<uint64_t, capacity> sorted{};
+        std::copy_n(_values.begin(), n, sorted.begin());
+        std::sort(sorted.begin(), sorted.begin() + n);
+        auto at = [&](double q) {
+            const double rank = q * double(n - 1);
+            return sorted[std::min(n - 1, std::max<uint64_t>(0, uint64_t(std::llround(rank))))];
+        };
+        s.p50 = at(0.50);
+        s.p90 = at(0.90);
+        s.p95 = at(0.95);
+        s.p99 = at(0.99);
+        s.max = sorted[n - 1];
+        return s;
+    }
+
+  private:
+    std::array<uint64_t, capacity> _values{};
+    uint64_t _next = 0;
+};
+
 struct config
 {
     wivrn::multipath::mode mode = wivrn::multipath::mode::adaptive;
@@ -340,6 +398,23 @@ struct path_state
     uint64_t reorder_events = 0;
     uint64_t missing_shards = 0;
 
+    // What was actually observed, kept apart from the estimates that drive the
+    // decision. The pacing penalty is a projection the scheduler charges itself;
+    // these are wall-clock measurements, so a reader can tell a pacing delay
+    // that happened from a penalty that was only priced. `latency_window` holds
+    // the receiver-reported turnaround samples themselves (downlink + receiver
+    // + feedback hop), `send_call_window` the time the submit call took and
+    // `send_gap_window` the gap between successive submissions on this path.
+    sample_window latency_window;
+    sample_window send_call_window;
+    sample_window send_gap_window;
+    time_point last_send_at{};
+    // Completions that could be checked against their frame's own deadline, and
+    // how many arrived after it. Loop metric: the feedback hop is included, so
+    // the rate is comparable between arms rather than absolute.
+    uint64_t deadline_samples = 0;
+    uint64_t deadline_misses = 0;
+
     // Delivery turnaround samples: frame submission to the feedback that
     // reported its completion on this path.
     uint64_t latency_ewma_us = 0;
@@ -446,6 +521,12 @@ class scheduler
         s.pace_refill_at = {};
         s.pace_allow_pct = _cfg.pacing_gain_pct;
         s.queue_bytes = 0;
+        s.latency_window.clear();
+        s.send_call_window.clear();
+        s.send_gap_window.clear();
+        s.last_send_at = {};
+        s.deadline_samples = 0;
+        s.deadline_misses = 0;
         s.last_progress = clock::now();
         s.enabled_at = s.last_progress;
     }
@@ -608,6 +689,17 @@ class scheduler
         *oldest = {stream_idx, frame_idx, deadline, true};
     }
 
+    // Receiver feedback names a frame but not a stream, so a completion is
+    // checked against the earliest deadline recorded for that frame.
+    std::optional<time_point> earliest_deadline_for_frame(uint64_t frame_idx) const
+    {
+        std::optional<time_point> best;
+        for (const auto & d: _deadlines)
+            if (d.valid and d.frame_idx == frame_idx and (not best or d.deadline < *best))
+                best = d.deadline;
+        return best;
+    }
+
     std::optional<time_point> frame_deadline(uint8_t stream_idx, uint64_t frame_idx) const
     {
         for (const auto & d: _deadlines)
@@ -682,6 +774,13 @@ class scheduler
                 {
                     latency_sampled = true;
                     const uint64_t sample_us = uint64_t(std::max<int64_t>(0, (now - *sent) / std::chrono::microseconds(1)));
+                    s.latency_window.note(sample_us);
+                    if (auto due = earliest_deadline_for_frame(c.last_frame_idx); due)
+                    {
+                        ++s.deadline_samples;
+                        if (now > *due)
+                            ++s.deadline_misses;
+                    }
                     if (s.latency_ewma_us == 0)
                     {
                         s.latency_ewma_us = sample_us;
@@ -952,6 +1051,22 @@ class scheduler
         return best;
     }
 
+    // Wall-clock facts about a submission: how long the submit call took and how
+    // long since the previous one. Pacing is expected to change the split and the
+    // projections; whether it also changes real submission delay is measured here
+    // rather than assumed either way. Values are capped at one second.
+    void note_send_observed(path_index p, uint64_t send_us, time_point now)
+    {
+        auto & s = _paths[p];
+        if (s.last_send_at != time_point{})
+        {
+            const auto gap_us = std::max<int64_t>(0, (now - s.last_send_at) / std::chrono::microseconds(1));
+            s.send_gap_window.note(std::min<uint64_t>(uint64_t(gap_us), 1'000'000));
+        }
+        s.last_send_at = now;
+        s.send_call_window.note(std::min(send_us, uint64_t(1'000'000)));
+    }
+
     std::string state_line() const
     {
         std::ostringstream out;
@@ -965,7 +1080,14 @@ class scheduler
                 << ",retired=" << s.retired_bytes << ",pace_us=" << pacing_penalty_us(path_index(i))
                 << ",pace_steered=" << s.pace_steered << ",pace_allow=" << s.pace_allow_pct
                 << ",queue_bytes=" << s.queue_bytes << ",pace_drops=" << s.pace_drop_events << ",dup=" << s.duplicate_shards
-                << ",reorder=" << s.reorder_events << ",missing=" << s.missing_shards << "}";
+                << ",reorder=" << s.reorder_events << ",missing=" << s.missing_shards;
+            const auto lat = s.latency_window.percentile();
+            const auto send = s.send_call_window.percentile();
+            const auto gap = s.send_gap_window.percentile();
+            out << ",lat_p50=" << lat.p50 << ",lat_p95=" << lat.p95 << ",lat_p99=" << lat.p99 << ",lat_n=" << lat.count
+                << ",late_fb=" << s.deadline_misses << "/" << s.deadline_samples << ",send_p95=" << send.p95
+                << ",send_max=" << send.max << ",gap_p95=" << gap.p95;
+            out << "}";
         }
         return out.str();
     }
@@ -1127,18 +1249,46 @@ class delivery_tracker
     // already_present and out_of_order come from the accumulator, which owns
     // the frame window and therefore bounds the deduplication state.
     //
+    // Per-frame assembly spread, measured on the receiver's own clock: the
+    // first shard of a frame to the shard that completes it. Unlike the sender's
+    // turnaround sample it carries no feedback hop, so it is the clean measure of
+    // what spreading a frame across two paths costs in delivery time, and
+    // `late_frames` counts the frames whose spread passed the transport's own
+    // deadline. Frames that never complete are not sampled (they show up in the
+    // missing counters instead), and a completion is sampled once.
+    struct delivery_spread_stats
+    {
+        uint64_t spread_frames = 0;
+        uint64_t late_frames = 0;
+        sample_window::stats spread{};
+    };
+
+    void set_deadline_threshold_us(uint64_t us)
+    {
+        _deadline_threshold_us = us;
+    }
+
+    delivery_spread_stats spread_stats() const
+    {
+        return {_spread_frames, _late_frames, _spreads.percentile()};
+    }
+
     // frame_complete must mean "the shard that carries the frame timing arrived
     // on this path", because the sender turns last_frame_idx into a one-way
     // delay sample by subtracting its own submission time for that frame. A
     // partial frame would price a shard in flight as if it were a completed
     // frame, and that latency estimate drives the scheduling decision.
+    // `now` is the receive time; without it the spread stays unmeasured and the
+    // counters behave exactly as they did.
     outcome record(path_index p,
                    uint64_t wire_bytes,
                    bool already_present,
                    bool out_of_order,
                    uint64_t frame_idx,
-                   bool frame_complete = false)
+                   bool frame_complete = false,
+                   time_point now = {})
     {
+        note_arrival(frame_idx, now);
         auto & c = _counters[p];
         if (already_present)
         {
@@ -1146,7 +1296,7 @@ class delivery_tracker
             // A duplicate that completes the frame is still the completion the
             // sender needs; first-arrival deduplication does not hide it.
             if (frame_complete)
-                note_frame_complete(p, frame_idx);
+                note_frame_complete(p, frame_idx, now);
             return outcome::duplicate;
         }
         ++c.delivered_shards;
@@ -1154,7 +1304,7 @@ class delivery_tracker
         if (out_of_order)
             ++c.reorder_events;
         if (frame_complete)
-            note_frame_complete(p, frame_idx);
+            note_frame_complete(p, frame_idx, now);
         return out_of_order ? outcome::reorder : outcome::accepted;
     }
 
@@ -1169,11 +1319,12 @@ class delivery_tracker
         _gaps[p] = gap;
     }
 
-    void note_frame_complete(path_index p, uint64_t frame_idx)
+    void note_frame_complete(path_index p, uint64_t frame_idx, time_point now = {})
     {
         _gaps[p] = {};
         _counters[p].last_frame_idx = std::max(_counters[p].last_frame_idx, frame_idx);
         _counters[p].has_last_frame = true;
+        note_completion_spread(frame_idx, now);
     }
 
     const path_counters & counters(path_index p) const
@@ -1201,8 +1352,52 @@ class delivery_tracker
     }
 
   private:
+    static constexpr size_t arrival_slots = 64;
+
+    struct frame_arrival
+    {
+        uint64_t frame_idx = 0;
+        bool valid = false;
+        time_point first{};
+        time_point last{};
+    };
+
+    void note_arrival(uint64_t frame_idx, time_point now)
+    {
+        if (now == time_point{})
+            return;
+        auto & slot = _arrivals[frame_idx % arrival_slots];
+        if (not slot.valid or slot.frame_idx != frame_idx)
+        {
+            slot = {frame_idx, true, now, now};
+            return;
+        }
+        if (now > slot.last)
+            slot.last = now;
+    }
+
+    void note_completion_spread(uint64_t frame_idx, time_point now)
+    {
+        if (now == time_point{})
+            return;
+        auto & slot = _arrivals[frame_idx % arrival_slots];
+        if (not slot.valid or slot.frame_idx != frame_idx)
+            return; // sampled already, or the frame started before tracking did
+        slot.valid = false;
+        const auto us = uint64_t(std::max<int64_t>(0, (std::max(now, slot.last) - slot.first) / std::chrono::microseconds(1)));
+        _spreads.note(us);
+        ++_spread_frames;
+        if (_deadline_threshold_us != 0 and us > _deadline_threshold_us)
+            ++_late_frames;
+    }
+
     std::array<path_counters, path_count> _counters{};
     std::array<nack, path_count> _gaps{};
+    std::array<frame_arrival, arrival_slots> _arrivals{};
+    sample_window _spreads{};
+    uint64_t _spread_frames = 0;
+    uint64_t _late_frames = 0;
+    uint64_t _deadline_threshold_us = 0;
 };
 
 // Which socket the packet currently being deserialized arrived on. The client
