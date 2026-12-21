@@ -285,6 +285,11 @@ struct path_state
 
     uint64_t delivered_rate_bps = 0;
 
+    // Feedback intervals without a latency sample, and clean intervals while
+    // recovering without delivery. See the blind recovery in note_feedback.
+    uint32_t blind_intervals = 0;
+    uint32_t blind_healthy_intervals = 0;
+
     // True while latency/jitter still hold the value fabricated by a submit
     // stall rather than a receiver measurement.
     bool penalty_from_stall = false;
@@ -537,9 +542,11 @@ class scheduler
             }
 
             // Per-path latency sample.
+            bool latency_sampled = false;
             if (c.has_last_frame)
                 if (auto sent = frame_submit_time(c.last_frame_idx, path_index(i)); sent)
                 {
+                    latency_sampled = true;
                     const uint64_t sample_us = uint64_t(std::max<int64_t>(0, (now - *sent) / std::chrono::microseconds(1)));
                     if (s.latency_ewma_us == 0)
                     {
@@ -601,6 +608,45 @@ class scheduler
                     s.healthy = true;
                     s.degraded_samples = 0;
                 }
+            }
+
+            // Carrying nothing is not evidence of a slow link: a path the
+            // scheduler has stopped feeding produces no delivery samples, so
+            // sample-driven recovery alone leaves it pinned wherever one queue
+            // drain put it. After a confirmation streak of quiet intervals,
+            // recover it blindly: penalties decay and capacity climbs by the
+            // same bounded step as measured recovery, capped at the
+            // conservative seed. Any real sample takes over immediately, and a
+            // fresh stall halves the estimate again on the spot.
+            if (latency_sampled)
+            {
+                s.blind_intervals = 0;
+                s.blind_healthy_intervals = 0;
+            }
+            else if (not stalled)
+                ++s.blind_intervals;
+
+            if (s.blind_intervals >= recovery_confirm_intervals and not stalled)
+            {
+                if (s.jitter_ewma_us > _cfg.stall_us / 8)
+                    s.jitter_ewma_us = std::max(_cfg.stall_us / 8, uint64_t(double(s.jitter_ewma_us) * 0.5));
+                if (s.latency_min_us and s.latency_ewma_us > s.latency_min_us)
+                    s.latency_ewma_us = std::max(s.latency_min_us, uint64_t(double(s.latency_ewma_us) * 0.7));
+                if (s.jitter_ewma_us <= _cfg.stall_us / 8)
+                    s.penalty_from_stall = false;
+
+                if (not s.healthy and s.jitter_ewma_us < _cfg.jitter_threshold_us / 2
+                    && ++s.blind_healthy_intervals >= 3)
+                {
+                    s.healthy = true;
+                    s.degraded_samples = 0;
+                    s.blind_healthy_intervals = 0;
+                }
+
+                if (s.healthy and s.est_capacity_bps < _cfg.initial_capacity_bps)
+                    s.est_capacity_bps = std::min(_cfg.initial_capacity_bps,
+                                                   s.est_capacity_bps
+                                                       + uint64_t(double(s.est_capacity_bps) * _cfg.capacity_rise));
             }
         }
 
@@ -816,6 +862,10 @@ class scheduler
                 _paths[p].retired_bytes += slot.submitted[p];
             }
     }
+
+    // Quiet feedback intervals before an unmeasured path may start recovering
+    // (about 0.2 s at the default 25 ms feedback cadence).
+    static constexpr uint32_t recovery_confirm_intervals = 8;
 
     static constexpr size_t frame_submit_slots = 64;
     // Frames whose submitted bytes are still tracked per path. At 120 fps this

@@ -372,6 +372,130 @@ void test_starved_path_climbs_back_once_retired()
     CHECK(sched.outstanding_bytes(primary) <= 10'000);
 }
 
+void test_abandoned_path_recovers_without_traffic()
+{
+    named_case c("abandoned_path_recovers_without_traffic");
+    config cfg;
+    cfg.initial_capacity_bps = 300'000'000;
+    cfg.min_capacity_bps = 1'000'000;
+    cfg.capacity_rise = 0.10;
+    cfg.stall_us = 8'000;
+    cfg.jitter_threshold_us = 4'000;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary);
+
+    feedback seed;
+    seed.seq = 1;
+    sched.note_feedback(seed, t0);
+
+    // A queue drain: a 300 ms turnaround followed by a 1 ms one, which leaves a
+    // jitter far above the threshold and marks the path degraded. The scheduler
+    // then stops feeding it, so no further sample ever arrives.
+    sched.note_frame_submitted(10, secondary, at_us(0));
+    feedback first;
+    first.seq = 2;
+    first.paths[secondary].delivered_bytes = 100'000;
+    first.paths[secondary].has_last_frame = true;
+    first.paths[secondary].last_frame_idx = 10;
+    sched.note_feedback(first, at_us(300'000));
+
+    sched.note_frame_submitted(11, secondary, at_us(400'000));
+    feedback second;
+    second.seq = 3;
+    second.paths[secondary].delivered_bytes = 200'000;
+    second.paths[secondary].has_last_frame = true;
+    second.paths[secondary].last_frame_idx = 11;
+    sched.note_feedback(second, at_us(401'000));
+
+    CHECK(sched.state(secondary).jitter_ewma_us >= cfg.jitter_threshold_us);
+    CHECK(not sched.state(secondary).healthy);
+    const uint64_t degraded_capacity = sched.state(secondary).est_capacity_bps;
+    CHECK(degraded_capacity < cfg.initial_capacity_bps);
+    CHECK(degraded_capacity > cfg.min_capacity_bps);
+
+    // Quiet intervals with no delivery at all: the penalties must decay and the
+    // estimate must start climbing again, in bounded time.
+    int intervals = 0;
+    bool healed = false;
+    for (; intervals < 40; ++intervals)
+    {
+        feedback quiet;
+        quiet.seq = uint64_t(intervals + 4);
+        quiet.paths[secondary].delivered_bytes = 200'000;
+        sched.note_feedback(quiet, at_us(500'000 + int64_t(intervals) * 25'000));
+        if (sched.state(secondary).healthy)
+        {
+            healed = true;
+            break;
+        }
+    }
+    CHECK(healed);
+    CHECK(intervals <= 25); // <= about 0.6 s of feedback at the default cadence
+    CHECK(sched.state(secondary).jitter_ewma_us <= cfg.stall_us / 8);
+    CHECK(sched.state(secondary).est_capacity_bps > degraded_capacity);
+}
+
+void test_blind_recovery_is_capped()
+{
+    named_case c("blind_recovery_is_capped");
+    config cfg;
+    cfg.initial_capacity_bps = 150'000'000;
+    cfg.min_capacity_bps = 1'000'000;
+    cfg.capacity_rise = 0.10;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary);
+
+    // Stalls take the estimate to the floor, which is where an abandoned path
+    // was pinned: with no delivery there was nothing to raise it.
+    for (int i = 0; i < 12; ++i)
+        sched.note_stall(secondary, at_us(int64_t(i) * 1'000));
+    CHECK_EQ(sched.state(secondary).est_capacity_bps, cfg.min_capacity_bps);
+
+    feedback seed;
+    seed.seq = 1;
+    sched.note_feedback(seed, t0);
+    for (int i = 0; i < 400; ++i)
+    {
+        feedback quiet;
+        quiet.seq = uint64_t(i + 2);
+        sched.note_feedback(quiet, at_us(int64_t(i + 1) * 25'000));
+    }
+    // Recovery is gradual and stops at the conservative seed: unmeasured bytes
+    // are never treated as more capacity than the configured ceiling.
+    CHECK_EQ(sched.state(secondary).est_capacity_bps, cfg.initial_capacity_bps);
+    CHECK(sched.state(secondary).healthy);
+}
+
+void test_delivery_sample_ends_blind_recovery()
+{
+    named_case c("delivery_sample_ends_blind_recovery");
+    config cfg;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary);
+    sched.note_frame_submitted(7, secondary, t0);
+
+    feedback seed;
+    seed.seq = 1;
+    sched.note_feedback(seed, t0);
+    for (int i = 0; i < 12; ++i)
+    {
+        feedback quiet;
+        quiet.seq = uint64_t(i + 2);
+        sched.note_feedback(quiet, at_us(int64_t(i + 1) * 25'000));
+    }
+    CHECK(sched.state(secondary).blind_intervals >= 4);
+
+    // A real measurement takes over from the blind rule on the next sample.
+    feedback real;
+    real.seq = 20;
+    real.paths[secondary].delivered_bytes = 50'000;
+    real.paths[secondary].has_last_frame = true;
+    real.paths[secondary].last_frame_idx = 7;
+    sched.note_feedback(real, at_us(400'000));
+    CHECK_EQ(sched.state(secondary).blind_intervals, uint32_t(0));
+    CHECK(sched.state(secondary).latency_ewma_us > 0);
+}
+
 void test_frame_accounting_is_bounded()
 {
     named_case c("frame_accounting_is_bounded");
@@ -980,6 +1104,9 @@ int main()
     test_lost_shards_stop_counting_as_queue();
     test_starved_path_climbs_back_once_retired();
     test_frame_accounting_is_bounded();
+    test_abandoned_path_recovers_without_traffic();
+    test_blind_recovery_is_capped();
+    test_delivery_sample_ends_blind_recovery();
     test_capacity_falls_fast_and_rises_slowly();
     test_excessive_jitter_marks_path_degraded();
     test_duplicate_feedback_is_ignored();
