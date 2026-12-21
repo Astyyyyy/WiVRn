@@ -35,6 +35,7 @@
 
 #include "packed_quaternion.h"
 #include "smp.h"
+#include "wivrn_multipath.h"
 #include "wivrn_serialization_types.h"
 
 namespace wivrn
@@ -373,6 +374,28 @@ struct headset_info_packet
 struct handshake
 {
 	// Sending this on TCP means connection will be TCP only
+};
+
+// A secondary path the headset can offer, offered over the (encrypted, session
+// bound) control socket. local_address must be a global-scope address currently
+// up on interface_name; the server uses prefix_length to pick a server address
+// on the same link, so no routing guesswork is needed on either side.
+struct multipath_offer
+{
+	std::string interface_name;
+	std::string local_address;
+	uint8_t prefix_length = 0;
+};
+
+// Receiver-driven per-path delivery feedback: cumulative counters for each
+// path plus the shards the receiver is still missing. Sent over the control
+// socket, so a congested data path cannot delay the receiver's own evidence.
+struct multipath_feedback
+{
+	uint64_t seq = 0;
+	std::array<multipath::path_counters, multipath::path_count> paths;
+	std::array<multipath::nack, 2> nacks;
+	uint8_t nack_count = 0;
 };
 
 enum pose_flags : uint8_t
@@ -733,6 +756,8 @@ using packets = std::variant<
         headset_info_packet,
         settings_changed,
         feedback,
+        multipath_offer,
+        multipath_feedback,
         audio_data,
         handshake,
         tracking,
@@ -791,6 +816,22 @@ struct handshake
 {
 	// -1 if stream socket should not be used
 	int stream_port;
+};
+
+// Secondary endpoint chosen by the server. server_address is one of the
+// server's own addresses on the link of the offered interface; port is the UDP
+// port the headset must connect its secondary stream socket to.
+struct multipath_accept
+{
+	std::string server_address;
+	uint16_t port = 0;
+	// wivrn::multipath::mode selected by the server.
+	uint8_t mode = 0;
+};
+
+struct multipath_reject
+{
+	std::string reason;
 };
 
 struct server_message
@@ -978,6 +1019,8 @@ using packets = std::variant<
         pin_check_2,
         pin_check_4,
         handshake,
+        multipath_accept,
+        multipath_reject,
         server_message,
         audio_stream_description,
         video_stream_description,

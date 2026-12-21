@@ -7,6 +7,7 @@
 // than "it did not crash".
 
 #include "wivrn_multipath.h"
+#include "wivrn_multipath_endpoint.h"
 #include "wivrn_shard_cache.h"
 
 #include <cstdlib>
@@ -705,6 +706,87 @@ void test_path_up_down_transitions()
     CHECK(sched.multipath_active());
 }
 
+void test_endpoint_parsing_and_links()
+{
+    named_case c("endpoint_parsing_and_links");
+
+    auto mapped = parse_address("10.86.200.234");
+    CHECK(mapped.has_value());
+    CHECK(IN6_IS_ADDR_V4MAPPED(&mapped->sin6_addr));
+    CHECK_EQ(address_to_text(*mapped), std::string("10.86.200.234"));
+    CHECK(not parse_address("not-an-address").has_value());
+    CHECK(not parse_address("").has_value());
+
+    auto v6 = parse_address("fd00::1");
+    CHECK(v6.has_value());
+    CHECK(not IN6_IS_ADDR_V4MAPPED(&v6->sin6_addr));
+
+    CHECK(same_link("10.86.200.233", "10.86.200.234", 29)); // both inside /29
+    CHECK(same_link("10.86.200.233", "10.86.200.233", 32));
+    CHECK(not same_link("10.86.200.233", "10.86.200.234", 31));
+    CHECK(not same_link("10.86.200.233", "10.86.200.240", 29)); // outside the /29
+    CHECK(not same_link("10.86.200.233", "192.168.1.135", 24));
+    CHECK(not same_link("10.86.200.233", "192.168.1.135", 0));
+    CHECK(not same_link("fd00::1", "10.86.200.1", 64)); // family mismatch
+    CHECK(same_link("fd00::1", "fd00::dead:beef", 64));
+    CHECK(not same_link("fd00::1", "fd01::1", 64));
+    CHECK(not same_link("garbage", "10.86.200.1", 24));
+
+    CHECK(interface_priority("usb0") < interface_priority("wlan0"));
+    CHECK(interface_denied("lo"));
+    CHECK(interface_denied("tailscale0"));
+    CHECK(interface_denied("wlanap"));
+    CHECK(interface_denied("br-10ec106c8eb1"));
+    CHECK(not interface_denied("usb0"));
+    CHECK(not interface_denied("wlan0"));
+}
+
+void test_secondary_endpoint_selection()
+{
+    named_case c("secondary_endpoint_selection");
+    // The real topology of this test host: usb0 on a /29, wired LAN on a /24.
+    std::vector<endpoint> server = {
+            {"enp19s0f4u1", "10.86.200.234", 29, true},
+            {"enp14s0", "192.168.1.168", 24, true},
+    };
+
+    endpoint offered_usb{"usb0", "10.86.200.233", 29, true};
+    auto selected = select_secondary_server_endpoint(server, offered_usb, "192.168.1.168");
+    CHECK(selected.has_value());
+    CHECK_EQ(selected->address, std::string("10.86.200.234"));
+
+    // An offer on the link already in use is not a second path.
+    CHECK(not select_secondary_server_endpoint(server, offered_usb, "10.86.200.234").has_value());
+
+    // An offer with no server address on its link is refused.
+    endpoint offered_other{"wlan0", "10.35.78.99", 24, true};
+    CHECK(not select_secondary_server_endpoint(server, offered_other, "192.168.1.168").has_value());
+
+    // Malformed offers are refused rather than guessed at.
+    endpoint empty{"wlan0", "", 0, true};
+    CHECK(not select_secondary_server_endpoint(server, empty, "192.168.1.168").has_value());
+    endpoint no_prefix{"wlan0", "10.86.200.233", 0, true};
+    CHECK(not select_secondary_server_endpoint(server, no_prefix, "192.168.1.168").has_value());
+}
+
+void test_endpoint_enumeration()
+{
+    named_case c("endpoint_enumeration");
+    const auto endpoints = enumerate_endpoints();
+    // Enumeration must not throw and must only report usable, non-denied interfaces.
+    for (const auto & e: endpoints)
+    {
+        CHECK(!e.interface_name.empty());
+        CHECK(parse_address(e.address).has_value());
+        CHECK(e.prefix_length >= 1 && e.prefix_length <= 128);
+        CHECK(!interface_denied(e.interface_name));
+        CHECK(same_link(e.address, e.address, e.prefix_length));
+    }
+    // Preference order must put wired/USB naming ahead of the rest.
+    for (size_t i = 1; i < endpoints.size(); ++i)
+        CHECK(interface_priority(endpoints[i - 1].interface_name) <= interface_priority(endpoints[i].interface_name));
+}
+
 } // namespace
 
 int main()
@@ -729,6 +811,9 @@ int main()
     test_receiver_tracker_accounting();
     test_config_environment();
     test_path_up_down_transitions();
+    test_endpoint_parsing_and_links();
+    test_secondary_endpoint_selection();
+    test_endpoint_enumeration();
 
     if (failures)
     {
