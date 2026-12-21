@@ -492,7 +492,9 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 			if (not (pfd.revents & POLLIN))
 				continue;
 
-			auto packets = control.receive_pending();
+			// poll says the kernel has bytes; TCP::receive_pending only reports
+			// frames that have already been read, so read one here.
+			auto packets = control.receive();
 			if (not packets)
 				continue;
 			if (auto * offered = std::get_if<from_headset::multipath_offer>(&*packets))

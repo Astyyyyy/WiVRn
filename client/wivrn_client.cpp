@@ -387,7 +387,11 @@ void wivrn_session::multipath_finish()
 			++accept_polls;
 			++accept_readable;
 
-			while (auto packet = control.receive_pending())
+			// TCP::receive_pending only returns frames that were already read
+			// from the socket, so after poll reports readability the answer is
+			// still in the kernel. Read exactly one frame there (a second read
+			// would report EAGAIN) and then drain whatever else is buffered.
+			for (auto packet = control.receive(); packet; packet = control.receive_pending())
 			{
 				if (auto * accepted = std::get_if<to_headset::multipath_accept>(&*packet))
 				{
@@ -448,7 +452,8 @@ void wivrn_session::multipath_finish()
 		// The server answers on the secondary socket; only a reply there proves
 		// that the new path is usable end to end.
 		bool confirmed = false;
-		const auto confirm_deadline = std::chrono::steady_clock::now() + 1s;
+		// Match the two seconds the server allows for the whole exchange.
+		const auto confirm_deadline = std::chrono::steady_clock::now() + 2s;
 		while (not confirmed && not timed_out(confirm_deadline))
 		{
 			pollfd pfd{secondary_socket.get_fd(), POLLIN, 0};
@@ -462,7 +467,10 @@ void wivrn_session::multipath_finish()
 			if (not (pfd.revents & POLLIN))
 				continue;
 
-			while (auto packet = secondary_socket.receive_pending())
+			// UDP::receive_pending only drains datagrams already read from the
+			// socket, so read after poll reports readability; recvmmsg also
+			// queues the rest of the batch for receive_pending.
+			for (auto packet = secondary_socket.receive(); packet; packet = secondary_socket.receive_pending())
 			{
 				if (std::holds_alternative<to_headset::handshake>(*packet))
 					confirmed = true;
