@@ -89,8 +89,7 @@ public:
 	private:
 		uint16_t _highest_seen = 0;
 		bool _have_highest = false;
-
-	public:
+	};
 
 private:
 	shard_set current;

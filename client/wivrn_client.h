@@ -246,11 +246,14 @@ public:
 		return _uplink_path.load();
 	}
 
-	bool send_multipath_feedback(const from_headset::multipath_feedback & packet)
+	// By value: typed_socket::send needs an rvalue to serialize in place, and
+	// feedback packets are small enough that a copy is cheaper than the
+	// bookkeeping a reference would require here.
+	bool send_multipath_feedback(from_headset::multipath_feedback packet)
 	{
 		try
 		{
-			send_control(packet);
+			send_control(std::move(packet));
 			return true;
 		}
 		catch (std::exception &)
