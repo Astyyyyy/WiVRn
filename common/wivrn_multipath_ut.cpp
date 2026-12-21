@@ -951,6 +951,26 @@ void test_config_environment()
     unsetenv("WIVRN_MULTIPATH_PACING_GAIN_PCT");
     unsetenv("WIVRN_MULTIPATH_PACING_MAX_DEBT_US");
 
+    setenv("WIVRN_MULTIPATH_QUEUE_DROP_FACTOR", "1.5", 1);
+    threw = false;
+    try
+    {
+        auto c2 = config::from_env();
+        (void)c2;
+    }
+    catch (const std::exception &)
+    {
+        threw = true;
+    }
+    CHECK(threw);
+    unsetenv("WIVRN_MULTIPATH_QUEUE_DROP_FACTOR");
+
+    setenv("WIVRN_MULTIPATH_TX_IFACES", "enp19s0f4u1,enp14s0", 1);
+    auto queues = config::from_env();
+    CHECK_EQ(queues.tx_ifaces, std::string("enp19s0f4u1,enp14s0"));
+    CHECK(queues.queue_feedback_enabled);
+    unsetenv("WIVRN_MULTIPATH_TX_IFACES");
+
     setenv("WIVRN_MULTIPATH_PACING_GAIN_PCT", "150", 1);
     threw = false;
     try
@@ -1278,6 +1298,144 @@ void test_pacing_leaves_single_link_and_controls_alone()
     }
 }
 
+
+// Measured egress-queue feedback: the host reads its own interface counters, so
+// the kernel and device queue that receiver feedback cannot report is priced
+// from measurements rather than guesses.
+void test_reported_egress_queue_is_priced()
+{
+    named_case c("reported_egress_queue_is_priced");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+    cfg.pacing_gain_pct = 100;
+    cfg.pacing_max_debt_us = 200'000; // cap = 100 Mbps x 200 ms / 8 = 2.5 MB
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+    const uint64_t base = sched.projected_arrival_us(secondary, 0);
+
+    // 300 kB queued on the way out is 24 ms of wire time at 100 Mbps.
+    sched.note_path_queue_state(secondary, 300'000, 0, t0);
+    CHECK_EQ(sched.state(secondary).queue_bytes, uint64_t(300'000));
+    CHECK_EQ(sched.projected_arrival_us(secondary, 0), base + 24'000);
+
+    // A surprising reading is clamped, so its influence stays bounded.
+    sched.note_path_queue_state(secondary, 10'000'000, 0, t0);
+    const uint64_t cap_bytes = cfg.initial_capacity_bps * cfg.pacing_max_debt_us / 8'000'000ull;
+    CHECK_EQ(sched.state(secondary).queue_bytes, cap_bytes);
+    CHECK_EQ(sched.projected_arrival_us(secondary, 0), base + cfg.pacing_max_debt_us);
+}
+
+void test_egress_drops_tighten_the_allowance()
+{
+    named_case c("egress_drops_tighten_the_allowance");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+    cfg.pacing_gain_pct = 100;
+    cfg.pacing_min_gain_pct = 25;
+    cfg.queue_drop_factor = 0.5;
+    cfg.pacing_max_debt_us = 200'000;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+    CHECK_EQ(sched.state(secondary).pace_allow_pct, uint64_t(100));
+
+    // Ten dropped datagrams: an immediate charge, and half the feed allowance.
+    sched.note_path_queue_state(secondary, 0, 10, t0);
+    CHECK_EQ(sched.state(secondary).pace_allow_pct, uint64_t(50));
+    CHECK_EQ(sched.state(secondary).pace_drop_events, uint64_t(1));
+    CHECK_EQ(sched.state(secondary).pace_debt_bytes, uint64_t(10 * 1400));
+
+    sched.note_submitted(secondary, 1'000'000, t0);
+    CHECK_EQ(sched.state(secondary).pace_debt_bytes, uint64_t(1'000'000 + 10 * 1400));
+
+    // The tightened allowance drains the debt at 50 Mbps, not 100.
+    sched.note_submitted(secondary, 0, at_us(20'000));
+    CHECK_EQ(sched.state(secondary).pace_debt_bytes, uint64_t(1'014'000 - 125'000));
+
+    // Same history with no drop seen: the full drain rate pays it off faster.
+    scheduler clean(cfg);
+    clean.note_path_up(secondary, cfg.initial_capacity_bps);
+    clean.note_submitted(secondary, 1'000'000, t0);
+    clean.note_submitted(secondary, 0, at_us(20'000));
+    CHECK_EQ(clean.state(secondary).pace_debt_bytes, uint64_t(1'000'000 - 250'000));
+}
+
+void test_clean_samples_restore_the_allowance()
+{
+    named_case c("clean_samples_restore_the_allowance");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+    cfg.pacing_gain_pct = 100;
+    cfg.pacing_min_gain_pct = 25;
+    cfg.queue_drop_factor = 0.5;
+    cfg.queue_rise_pct = 2;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+
+    sched.note_path_queue_state(secondary, 0, 7, t0);
+    CHECK_EQ(sched.state(secondary).pace_allow_pct, uint64_t(50));
+
+    // Samples with no new drops climb gradually and never past the configured
+    // gain: fast fall, slow rise, as everywhere else in the scheduler.
+    uint64_t previous = 50;
+    for (int i = 1; i <= 40; ++i)
+    {
+        sched.note_path_queue_state(secondary, 0, 7, at_us(int64_t(i) * 1000));
+        const uint64_t allow = sched.state(secondary).pace_allow_pct;
+        CHECK(allow > previous || allow == cfg.pacing_gain_pct);
+        CHECK(allow <= cfg.pacing_gain_pct);
+        CHECK_EQ(sched.state(secondary).pace_drop_events, uint64_t(1));
+        previous = allow;
+        if (i == 1)
+            CHECK_EQ(allow, uint64_t(52));
+    }
+    CHECK_EQ(sched.state(secondary).pace_allow_pct, uint64_t(100));
+
+    // A counter that goes backwards (interface reset) is neither a drop event
+    // nor a recovery sample.
+    sched.note_path_queue_state(secondary, 0, 3, at_us(60'000));
+    CHECK_EQ(sched.state(secondary).pace_allow_pct, uint64_t(100));
+    CHECK_EQ(sched.state(secondary).pace_drop_events, uint64_t(1));
+    CHECK_EQ(sched.state(secondary).queue_drops_observed, uint64_t(3));
+}
+
+void test_queue_feedback_leaves_single_link_and_controls_alone()
+{
+    named_case c("queue_feedback_leaves_single_link_and_controls_alone");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+
+    // Queue feedback switched off: nothing is stored and nothing is charged.
+    config off = cfg;
+    off.queue_feedback_enabled = false;
+    scheduler disabled(off);
+    disabled.note_path_up(secondary, off.initial_capacity_bps);
+    const uint64_t before = disabled.projected_arrival_us(secondary, 0);
+    disabled.note_path_queue_state(secondary, 900'000, 5, t0);
+    CHECK_EQ(disabled.state(secondary).queue_bytes, uint64_t(0));
+    CHECK_EQ(disabled.state(secondary).pace_allow_pct, off.pacing_gain_pct);
+    CHECK_EQ(disabled.projected_arrival_us(secondary, 0), before);
+
+    // One usable path, and each experimental control: the measured queue is not
+    // in play, so their projections are what they were.
+    scheduler single(cfg);
+    single.note_path_queue_state(primary, 900'000, 5, t0);
+    CHECK_EQ(single.state(primary).queue_bytes, uint64_t(0));
+    CHECK_EQ(single.state(primary).pace_drop_events, uint64_t(0));
+
+    for (mode m: {mode::off, mode::fixed_split, mode::full_redundancy})
+    {
+        auto c2 = cfg;
+        c2.mode = m;
+        scheduler sched(c2);
+        sched.note_path_up(secondary, c2.initial_capacity_bps);
+        const uint64_t base = sched.projected_arrival_us(primary, 0);
+        sched.note_path_queue_state(primary, 900'000, 5, t0);
+        CHECK_EQ(sched.state(primary).queue_bytes, uint64_t(0));
+        CHECK_EQ(sched.state(primary).pace_allow_pct, c2.pacing_gain_pct);
+        CHECK_EQ(sched.projected_arrival_us(primary, 0), base);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1299,6 +1457,10 @@ int main()
     test_pacing_gain_sets_the_drain_rate();
     test_pacing_prices_a_queue_the_receiver_cannot_see();
     test_pacing_leaves_single_link_and_controls_alone();
+    test_reported_egress_queue_is_priced();
+    test_egress_drops_tighten_the_allowance();
+    test_clean_samples_restore_the_allowance();
+    test_queue_feedback_leaves_single_link_and_controls_alone();
     test_capacity_falls_fast_and_rises_slowly();
     test_excessive_jitter_marks_path_degraded();
     test_duplicate_feedback_is_ignored();

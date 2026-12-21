@@ -109,6 +109,17 @@ private:
 	uint64_t _multipath_retransmitted_bytes = 0;
 	uint32_t _multipath_pending_strikes = 0;
 	std::chrono::steady_clock::time_point _multipath_log_next{};
+	// Host egress counters per path: the kernel and device queue that receiver
+	// feedback cannot report. An empty interface name means no probe for it.
+	std::array<std::string, 2> _multipath_tx_ifaces{};
+	std::array<uint64_t, 2> _multipath_tx_drops{};
+	std::array<uint64_t, 2> _multipath_tx_qdisc_drops{};
+	std::array<uint64_t, 2> _multipath_tx_backlog{};
+	std::array<bool, 2> _multipath_tx_qdisc_off{};
+	std::chrono::steady_clock::time_point _multipath_tx_sysfs_next{};
+	std::chrono::steady_clock::time_point _multipath_tx_qdisc_next{};
+	bool _multipath_tx_resolved = false;
+	bool _multipath_tx_reported = false;
 	// The client offers its secondary endpoint before the stream handshake, so
 	// the offer can arrive while the handshake itself is still being checked.
 	std::optional<from_headset::multipath_offer> _multipath_early_offer;
@@ -122,6 +133,7 @@ private:
 	{
 		sockaddr_in6 peer{};
 		std::string describe; // server endpoint the headset was told to reach
+		std::string iface; // which of our own interfaces owns that endpoint
 		std::string peer_seen; // first source address seen on the socket
 		std::string first_error;
 		std::chrono::steady_clock::time_point deadline{};
@@ -166,6 +178,7 @@ private:
 	// plus what the sender spent on duplication and retransmission. Throttled
 	// here so it cannot land on the video send path at batch cadence.
 	void multipath_log_state(std::chrono::steady_clock::time_point now);
+	void multipath_sample_tx_queues(std::chrono::steady_clock::time_point now);
 	void multipath_confirm_secondary(const sockaddr_in6 & peer_address);
 	void multipath_abandon_secondary(const char * reason);
 

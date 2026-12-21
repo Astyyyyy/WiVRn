@@ -34,6 +34,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdlib>
+#include <netdb.h>
 #include <poll.h>
 #include <regex>
 #include <string_view>
@@ -441,6 +442,89 @@ constexpr std::chrono::milliseconds multipath_offer_wait{1000};
 // up costs only bandwidth, so waiting longer than necessary is the safe error.
 constexpr std::chrono::milliseconds multipath_secondary_wait{15000};
 
+// A networking sysfs counter: one unsigned integer and nothing else.
+bool read_u64_file(const std::string & path, uint64_t & out)
+{
+	FILE * file = fopen(path.c_str(), "re");
+	if (!file)
+		return false;
+	char buffer[64]{};
+	bool read = fgets(buffer, sizeof(buffer), file) != nullptr;
+	fclose(file);
+	if (!read)
+		return false;
+	uint64_t parsed = 0;
+	auto [ptr, ec] = std::from_chars(buffer, buffer + std::strlen(buffer), parsed);
+	(void)ptr;
+	if (ec != std::errc{})
+		return false;
+	out = parsed;
+	return true;
+}
+
+// Interface names are only ever used to build one shell command, so keep them
+// to a plainly safe subset and drop anything else.
+std::string safe_tx_iface(std::string_view name)
+{
+	if (name.empty() or name.size() > 64)
+		return {};
+	for (char ch: name)
+	{
+		const bool ok = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+		                ch == '_' || ch == '-' || ch == '.';
+		if (!ok)
+			return {};
+	}
+	return std::string(name);
+}
+
+// Which of our own interfaces owns this numeric address. The endpoint
+// enumeration used for negotiation already knows every usable address and its
+// interface, so reuse it instead of a second route lookup.
+std::string interface_for_address_text(const std::string & address)
+{
+	for (const auto & endpoint: wivrn::multipath::enumerate_endpoints())
+		if (endpoint.address == address)
+			return endpoint.interface_name;
+	return {};
+}
+
+std::string local_interface_for_fd(int fd)
+{
+	sockaddr_storage storage{};
+	socklen_t length = sizeof(storage);
+	if (getsockname(fd, reinterpret_cast<sockaddr *>(&storage), &length) != 0)
+		return {};
+	char host[NI_MAXHOST]{};
+	if (getnameinfo(reinterpret_cast<const sockaddr *>(&storage), length, host, sizeof(host), nullptr, 0, NI_NUMERICHOST) != 0)
+		return {};
+	return interface_for_address_text(host);
+}
+
+// The queue disc's own drop count and backlog, which is where egress datagrams
+// go missing when it is the qdisc and not the driver queue overflowing. Reads
+// only and unprivileged; the driver queue's own byte count comes from sysfs.
+bool read_tx_qdisc_stats(const std::string & iface, uint64_t & dropped, uint64_t & backlog_bytes)
+{
+	FILE * pipe = popen(("tc -s qdisc show dev " + iface + " 2>/dev/null").c_str(), "re");
+	if (!pipe)
+		return false;
+	std::string text;
+	char buffer[4096];
+	size_t got = 0;
+	while ((got = fread(buffer, 1, sizeof(buffer), pipe)) > 0)
+		text.append(buffer, got);
+	pclose(pipe);
+
+	const auto drop_at = text.find("dropped ");
+	if (drop_at == std::string::npos)
+		return false;
+	dropped = std::strtoull(text.c_str() + drop_at + std::strlen("dropped "), nullptr, 10);
+	const auto backlog_at = text.find("backlog ");
+	backlog_bytes = backlog_at == std::string::npos ? 0 : std::strtoull(text.c_str() + backlog_at + std::strlen("backlog "), nullptr, 10);
+	return true;
+}
+
 uint64_t shard_wire_bytes(const wivrn::to_headset::video_stream_data_shard & shard)
 {
 	// Variant index byte, the serialized shard, and the 8 byte IV the socket prepends.
@@ -599,6 +683,7 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 		// is pending and finish the confirmation in the session poll loop.
 		multipath_secondary_pending pending;
 		pending.peer = *peer;
+		pending.iface = selected->interface_name;
 		pending.describe = selected->interface_name + " " + selected->address + ":" + std::to_string(port) + " <-> headset "
 		                   + offer.interface_name + " " + offer.address;
 		pending.deadline = std::chrono::steady_clock::now() + multipath_secondary_wait;
@@ -614,8 +699,100 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 	return {};
 }
 
+// Read the host's own egress counters for each path and hand them to the
+// scheduler: the bytes the kernel has queued on the way out, and the datagrams
+// it has dropped. Receiver feedback cannot see either, and a UDP send that the
+// device dropped is still reported as sent.
+void wivrn::wivrn_connection::multipath_sample_tx_queues(std::chrono::steady_clock::time_point now)
+{
+	if (not _multipath_scheduler or not _multipath_config)
+		return;
+	if (not _multipath_config->pacing_enabled or not _multipath_config->queue_feedback_enabled)
+		return;
+
+	if (not _multipath_tx_resolved)
+	{
+		_multipath_tx_resolved = true;
+		// WIVRN_MULTIPATH_TX_IFACES overrides detection: primary,secondary.
+		std::string_view names = _multipath_config->tx_ifaces;
+		for (size_t i = 0; i < _multipath_tx_ifaces.size() and not names.empty(); ++i)
+		{
+			const auto comma = names.find(',');
+			const std::string_view part = names.substr(0, comma);
+			if (not part.empty())
+				_multipath_tx_ifaces[i] = safe_tx_iface(part);
+			if (comma == std::string_view::npos)
+				break;
+			names = names.substr(comma + 1);
+		}
+		if (_multipath_tx_ifaces[multipath::primary].empty() && stream)
+		{
+			if (auto detected = local_interface_for_fd(stream.get_fd()); !detected.empty())
+				_multipath_tx_ifaces[multipath::primary] = safe_tx_iface(detected);
+		}
+		for (auto & name: _multipath_tx_ifaces)
+			if (not name.empty())
+				name = safe_tx_iface(name);
+	}
+
+	if (not _multipath_tx_reported)
+	{
+		_multipath_tx_reported = true;
+		std::string seen;
+		for (size_t i = 0; i < _multipath_tx_ifaces.size(); ++i)
+			if (not _multipath_tx_ifaces[i].empty())
+				seen += (seen.empty() ? "" : ",") + std::string(i == multipath::primary ? "primary=" : "secondary=") + _multipath_tx_ifaces[i];
+		multipath_log(seen.empty() ? "tx queue probe unavailable; pacing stays estimate-only"
+		                           : "tx queue probe on: " + seen);
+	}
+
+	// Cheap sysfs counters at the feedback cadence; the qdisc query is a process
+	// invocation, so it runs only once per state line.
+	const auto sysfs_every = std::max(std::chrono::microseconds(1000), std::chrono::microseconds(_multipath_config->feedback_interval_us));
+	if (now < _multipath_tx_sysfs_next)
+		return;
+	_multipath_tx_sysfs_next = now + sysfs_every;
+
+	const bool qdisc_due = now >= _multipath_tx_qdisc_next;
+	if (qdisc_due)
+		_multipath_tx_qdisc_next = now + std::max<std::chrono::milliseconds>(100ms, std::chrono::milliseconds(_multipath_config->log_interval_ms));
+
+	for (size_t i = 0; i < _multipath_tx_ifaces.size(); ++i)
+	{
+		const auto & iface = _multipath_tx_ifaces[i];
+		if (iface.empty())
+			continue;
+
+		uint64_t inflight = 0;
+		read_u64_file("/sys/class/net/" + iface + "/queues/tx-0/byte_queue_limits/inflight", inflight);
+		if (uint64_t value = 0; read_u64_file("/sys/class/net/" + iface + "/statistics/tx_dropped", value))
+			_multipath_tx_drops[i] = value;
+
+		if (qdisc_due and not _multipath_tx_qdisc_off[i])
+		{
+			uint64_t dropped = 0;
+			uint64_t backlog = 0;
+			if (read_tx_qdisc_stats(iface, dropped, backlog))
+			{
+				_multipath_tx_qdisc_drops[i] = dropped;
+				_multipath_tx_backlog[i] = backlog;
+			}
+			else
+				_multipath_tx_qdisc_off[i] = true;
+		}
+
+		const uint64_t queued = std::max(inflight, _multipath_tx_backlog[i]);
+		_multipath_scheduler->note_path_queue_state(multipath::path_index(i),
+		                                            queued,
+		                                            _multipath_tx_drops[i] + _multipath_tx_qdisc_drops[i],
+		                                            now);
+	}
+}
+
 void wivrn::wivrn_connection::multipath_log_state(std::chrono::steady_clock::time_point now)
 {
+	multipath_sample_tx_queues(now);
+
 	// Callers hold _video_send_mutex. Feedback is not required for this to run:
 	// a path that has stopped reporting is exactly the case worth seeing.
 	if (not _multipath_scheduler or not _multipath_config or _multipath_config->log_interval_ms == 0)
@@ -700,6 +877,7 @@ void wivrn::wivrn_connection::multipath_poll_secondary()
 void wivrn::wivrn_connection::multipath_confirm_secondary(const sockaddr_in6 & peer_address)
 {
 	std::string describe = _multipath_secondary ? _multipath_secondary->describe : std::string();
+	std::string iface = _multipath_secondary ? _multipath_secondary->iface : std::string();
 	_multipath_secondary.reset();
 
 	const uint16_t port = secondary.local_port();
@@ -721,6 +899,7 @@ void wivrn::wivrn_connection::multipath_confirm_secondary(const sockaddr_in6 & p
 	}
 
 	_multipath_scheduler->note_path_up(multipath::secondary, _multipath_config->initial_capacity_bps);
+	_multipath_tx_ifaces[multipath::secondary] = safe_tx_iface(iface);
 	_uplink_path_index.store(static_cast<int8_t>(multipath::primary));
 	_multipath_batches = 0;
 	_multipath_duplicated_bytes = 0;

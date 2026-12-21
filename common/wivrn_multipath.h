@@ -153,6 +153,20 @@ struct config
     // Largest debt worth charging, as wire time on the path itself.
     uint64_t pacing_max_debt_us = 20'000;
 
+    // Measured egress-queue feedback. Receiver feedback cannot see the kernel
+    // and device queue, and the host can read its own interface counters: the
+    // bytes the driver has queued, and the datagrams it has dropped. Both are
+    // fed in below, so the pacing allowance tracks the wire rather than only
+    // the estimate of it. `..._TX_IFACES` overrides the interface names when
+    // auto-detection is not wanted.
+    bool queue_feedback_enabled = true;
+    // A path seen dropping egress datagrams is fed this fraction of what it was
+    // allowed; a clean sample adds this many percentage points back.
+    double queue_drop_factor = 0.85;
+    uint64_t queue_rise_pct = 2;
+    uint64_t pacing_min_gain_pct = 25;
+    std::string tx_ifaces;
+
     // Bounded store of recent shard payloads, used for pending flushes and
     // retransmissions.
     uint64_t shard_cache_bytes = 512 * 1024;
@@ -230,6 +244,11 @@ struct config
         u64("WIVRN_MULTIPATH_PACING_WINDOW_US", c.pacing_window_us);
         u64("WIVRN_MULTIPATH_PACING_GAIN_PCT", c.pacing_gain_pct);
         u64("WIVRN_MULTIPATH_PACING_MAX_DEBT_US", c.pacing_max_debt_us);
+        real("WIVRN_MULTIPATH_QUEUE_DROP_FACTOR", c.queue_drop_factor);
+        u64("WIVRN_MULTIPATH_QUEUE_RISE_PCT", c.queue_rise_pct);
+        u64("WIVRN_MULTIPATH_MIN_GAIN_PCT", c.pacing_min_gain_pct);
+        if (const char * v = std::getenv("WIVRN_MULTIPATH_TX_IFACES"))
+            c.tx_ifaces = v;
 
         if (const char * v = std::getenv("WIVRN_MULTIPATH_RETRANSMIT"))
             c.retransmit_enabled = std::string_view(v) != "0";
@@ -237,6 +256,8 @@ struct config
             c.uplink_steering = std::string_view(v) != "0";
         if (const char * v = std::getenv("WIVRN_MULTIPATH_PACING"))
             c.pacing_enabled = std::string_view(v) != "0";
+        if (const char * v = std::getenv("WIVRN_MULTIPATH_QUEUE"))
+            c.queue_feedback_enabled = std::string_view(v) != "0";
 
         if (c.min_capacity_bps == 0 or c.min_capacity_bps > c.max_capacity_bps)
             throw std::runtime_error("Invalid WIVRN_MULTIPATH_MIN_KBPS");
@@ -254,6 +275,12 @@ struct config
             throw std::runtime_error("Invalid WIVRN_MULTIPATH_PACING_GAIN_PCT");
         if (c.pacing_max_debt_us < 1000)
             throw std::runtime_error("Invalid WIVRN_MULTIPATH_PACING_MAX_DEBT_US");
+        if (c.queue_drop_factor <= 0.0 or c.queue_drop_factor > 1.0)
+            throw std::runtime_error("Invalid WIVRN_MULTIPATH_QUEUE_DROP_FACTOR");
+        if (c.queue_rise_pct == 0 or c.queue_rise_pct > 25)
+            throw std::runtime_error("Invalid WIVRN_MULTIPATH_QUEUE_RISE_PCT");
+        if (c.pacing_min_gain_pct == 0 or c.pacing_min_gain_pct > c.pacing_gain_pct)
+            throw std::runtime_error("Invalid WIVRN_MULTIPATH_MIN_GAIN_PCT");
 
         return c;
     }
@@ -337,6 +364,15 @@ struct path_state
     // inferred from the split afterwards.
     uint64_t pace_steered = 0;
     time_point pace_refill_at{};
+    // Percentage of the capacity estimate this path may currently be fed at;
+    // tightened on measured egress drops and raised back gradually.
+    uint64_t pace_allow_pct = 0;
+    // Bytes the kernel reports queued on the path's egress interface, and the
+    // cumulative egress drops observed there.
+    uint64_t queue_bytes = 0;
+    uint64_t queue_drops_observed = 0;
+    // Feedback samples in which new egress drops were seen.
+    uint64_t pace_drop_events = 0;
 };
 
 class scheduler
@@ -364,7 +400,10 @@ class scheduler
             _cfg(cfg)
     {
         for (auto & p: _paths)
+        {
             p.est_capacity_bps = _cfg.initial_capacity_bps;
+            p.pace_allow_pct = _cfg.pacing_gain_pct;
+        }
         _paths[primary].usable = true;
         _uplink_path = primary;
     }
@@ -397,6 +436,8 @@ class scheduler
         s.pace_debt_bytes = 0;
         s.pace_steered = 0;
         s.pace_refill_at = {};
+        s.pace_allow_pct = _cfg.pacing_gain_pct;
+        s.queue_bytes = 0;
         s.last_progress = clock::now();
         s.enabled_at = s.last_progress;
     }
@@ -449,6 +490,38 @@ class scheduler
             return 0;
         const uint64_t capacity = std::clamp(s.est_capacity_bps, _cfg.min_capacity_bps, _cfg.max_capacity_bps);
         return s.pace_debt_bytes * 8'000'000ull / capacity;
+    }
+
+    // The host's own egress counters for a path: bytes the kernel says are
+    // queued on the interface, and the cumulative datagrams it has dropped.
+    // Queue bytes are priced as wire time like any other queue, capped so a
+    // surprising reading cannot dominate the projection; new drops both price a
+    // debt at once and cut what the path may be fed, recovered slowly.
+    void note_path_queue_state(path_index p, uint64_t queue_bytes, uint64_t dropped_total, time_point now)
+    {
+        if (not pacing_active() or not _cfg.queue_feedback_enabled)
+            return;
+        auto & s = _paths[p];
+        const uint64_t capacity = std::clamp(s.est_capacity_bps, _cfg.min_capacity_bps, _cfg.max_capacity_bps);
+        const uint64_t cap_bytes = capacity * _cfg.pacing_max_debt_us / 8'000'000ull;
+        s.queue_bytes = std::min(queue_bytes, cap_bytes);
+        if (dropped_total > s.queue_drops_observed)
+        {
+            const uint64_t delta = dropped_total - s.queue_drops_observed;
+            const uint64_t debt = s.pace_debt_bytes + delta * reference_bytes;
+            s.pace_debt_bytes = std::min(debt, cap_bytes);
+            s.pace_allow_pct = std::max(_cfg.pacing_min_gain_pct,
+                                        static_cast<uint64_t>(double(s.pace_allow_pct) * _cfg.queue_drop_factor));
+            ++s.pace_drop_events;
+            s.pace_refill_at = now;
+        }
+        else if (dropped_total == s.queue_drops_observed and s.pace_allow_pct < _cfg.pacing_gain_pct)
+        {
+            s.pace_allow_pct = std::min(_cfg.pacing_gain_pct, s.pace_allow_pct + _cfg.queue_rise_pct);
+        }
+        // A counter that went backwards is an interface reset or a different
+        // device behind the same name; follow it without reading it as recovery.
+        s.queue_drops_observed = dropped_total;
     }
 
     // Kernel accepted bytes. Not delivery: outstanding grows here and only
@@ -882,7 +955,8 @@ class scheduler
                 << ",cap_mbps=" << (s.est_capacity_bps / 1'000'000) << ",outstanding=" << outstanding_bytes(path_index(i))
                 << ",lat_us=" << s.latency_ewma_us << ",jit_us=" << s.jitter_ewma_us << ",stalls=" << s.stall_events
                 << ",retired=" << s.retired_bytes << ",pace_us=" << pacing_penalty_us(path_index(i))
-                << ",pace_steered=" << s.pace_steered << ",dup=" << s.duplicate_shards
+                << ",pace_steered=" << s.pace_steered << ",pace_allow=" << s.pace_allow_pct
+                << ",queue_bytes=" << s.queue_bytes << ",pace_drops=" << s.pace_drop_events << ",dup=" << s.duplicate_shards
                 << ",reorder=" << s.reorder_events << ",missing=" << s.missing_shards << "}";
         }
         return out.str();
@@ -954,9 +1028,12 @@ class scheduler
         const uint64_t serialization_us = reference_bytes * 8'000'000ull / capacity;
         const uint64_t base_us = (s.latency_ewma_us ? s.latency_ewma_us / 2 : 500) + serialization_us;
         uint64_t penalty_us = static_cast<uint64_t>(_cfg.jitter_weight * double(s.jitter_ewma_us));
+        // Bytes the kernel says are queued on the way out: the queue receiver
+        // feedback cannot report. Capped where it was read, so bounded.
+        const uint64_t queue_report_us = s.queue_bytes * 8'000'000ull / capacity;
         if (not s.healthy)
             penalty_us += _cfg.degraded_penalty_us;
-        return queue_us + penalty_us + pacing_penalty_us(p) + base_us;
+        return queue_us + penalty_us + pacing_penalty_us(p) + queue_report_us + base_us;
     }
 
     size_t usable_path_count() const
@@ -1010,7 +1087,7 @@ class scheduler
             s.pace_refill_at = now;
         const uint64_t elapsed_us = uint64_t(std::max<int64_t>(0, (now - s.pace_refill_at) / std::chrono::microseconds(1)));
         s.pace_refill_at = now;
-        const uint64_t drained = capacity * _cfg.pacing_gain_pct / 100 * elapsed_us / 8'000'000ull;
+        const uint64_t drained = capacity * s.pace_allow_pct / 100 * elapsed_us / 8'000'000ull;
         const uint64_t charged = s.pace_debt_bytes + bytes;
         const uint64_t debt = charged > drained ? charged - drained : 0;
         s.pace_debt_bytes = std::min(debt, debt_cap_bytes);
