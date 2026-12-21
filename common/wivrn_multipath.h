@@ -144,6 +144,10 @@ struct config
     // Receiver feedback cadence.
     uint64_t feedback_interval_us = 25'000;
 
+    // Periodic per-path state line, so a live session can be judged from the
+    // logs alone. 0 disables it.
+    uint64_t log_interval_ms = 1000;
+
     // Let the client spread its own uplink (tracking and friends) over the
     // healthier path.
     bool uplink_steering = true;
@@ -201,6 +205,7 @@ struct config
         u64("WIVRN_MULTIPATH_CACHE_BYTES", c.shard_cache_bytes);
         u64("WIVRN_MULTIPATH_CACHE_FRAMES", c.shard_cache_frames);
         u64("WIVRN_MULTIPATH_FEEDBACK_US", c.feedback_interval_us);
+        u64("WIVRN_MULTIPATH_LOG_MS", c.log_interval_ms);
         real("WIVRN_MULTIPATH_JITTER_WEIGHT", c.jitter_weight);
         real("WIVRN_MULTIPATH_CAPACITY_FALL", c.capacity_fall);
         real("WIVRN_MULTIPATH_CAPACITY_RISE", c.capacity_rise);

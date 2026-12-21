@@ -43,6 +43,7 @@ void scenes::stream::multipath_configure()
 		const auto cfg = wivrn::multipath::config::from_env();
 		_multipath_feedback_interval_us = cfg.feedback_interval_us;
 		_multipath_uplink_steering = cfg.uplink_steering;
+		_multipath_log_interval_us = cfg.log_interval_ms * 1000;
 
 		wivrn::multipath::receiver_selector::config selector_cfg;
 		selector_cfg.sample_interval_us = cfg.feedback_interval_us;
@@ -104,6 +105,20 @@ void scenes::stream::multipath_send_feedback()
 	_multipath_selector.note_sample(now);
 
 	const auto fb = _multipath_tracker.build_feedback(++_multipath_feedback_seq);
+
+	// What the receiver actually saw per path: the sender's estimates mean
+	// nothing if the delivered split is not this.
+	if (_multipath_log_interval_us != 0 && now >= _multipath_log_next)
+	{
+		_multipath_log_next = now + std::chrono::microseconds(_multipath_log_interval_us);
+		std::string state = "Multipath: receiver";
+		for (const auto & c: _multipath_tracker.counters())
+			state += " p{" + std::to_string(c.delivered_shards) + "/" + std::to_string(c.delivered_bytes)
+			         + "B/dup" + std::to_string(c.duplicate_shards) + "/reorder" + std::to_string(c.reorder_events)
+			         + "/missing" + std::to_string(c.missing_shards) + "}";
+		state += " uplink=" + std::to_string(int(_multipath_selector.selected()));
+		spdlog::info("{}", state);
+	}
 
 	wivrn::from_headset::multipath_feedback packet;
 	packet.seq = fb.seq;

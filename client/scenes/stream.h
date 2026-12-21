@@ -312,6 +312,8 @@ private:
 	uint64_t _multipath_feedback_seq = 0;
 	uint64_t _multipath_feedback_interval_us = 25'000;
 	std::chrono::steady_clock::time_point _multipath_last_feedback{};
+	uint64_t _multipath_log_interval_us = 1'000'000;
+	std::chrono::steady_clock::time_point _multipath_log_next{};
 	bool _multipath_active = false;
 	bool _multipath_uplink_steering = true;
 

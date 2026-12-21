@@ -694,8 +694,28 @@ void test_config_environment()
     CHECK(threw);
     unsetenv("WIVRN_MULTIPATH");
 
+    setenv("WIVRN_MULTIPATH_LOG_MS", "250", 1);
+    auto logged = config::from_env();
+    CHECK_EQ(logged.log_interval_ms, uint64_t(250));
+    unsetenv("WIVRN_MULTIPATH_LOG_MS");
+
+    setenv("WIVRN_MULTIPATH_LOG_MS", "-1", 1);
+    threw = false;
+    try
+    {
+        auto c = config::from_env();
+        (void)c;
+    }
+    catch (const std::exception &)
+    {
+        threw = true;
+    }
+    CHECK(threw);
+    unsetenv("WIVRN_MULTIPATH_LOG_MS");
+
     auto defaults = config::from_env();
     CHECK(defaults.mode == mode::adaptive);
+    CHECK_EQ(defaults.log_interval_ms, uint64_t(1000));
 }
 
 void test_path_up_down_transitions()

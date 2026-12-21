@@ -106,6 +106,7 @@ private:
 	uint64_t _multipath_duplicated_bytes = 0;
 	uint64_t _multipath_retransmitted_bytes = 0;
 	uint32_t _multipath_pending_strikes = 0;
+	std::chrono::steady_clock::time_point _multipath_log_next{};
 
 	const shard_template * find_template(multipath::shard_key key) const;
 	void remember_template(const to_headset::video_stream_data_shard & shard);
