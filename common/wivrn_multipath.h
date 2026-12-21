@@ -144,7 +144,15 @@ struct config
     // estimate loses work to the other one instead of absorbing the burst in a
     // socket buffer. The debt is capped, so a wrong estimate costs a bounded
     // amount of influence and cannot write a path off for ever.
-    bool pacing_enabled = true;
+    // Off by default: the matched 300 Mbps comparison (three interleaved pairs,
+    // ab-pace-20261221T120243Z) showed the mechanism binding hard - up to 97k
+    // shards per arm moved off a path, the egress allowance driven to its floor
+    // by measured qdisc drops - while the receiver-visible gap count rose in all
+    // three pairs (5774/7851/8673 -> 9712/12595/12572 shards) and USB egress
+    // drops did not fall (167/74/10 -> 160/405/342). Only the secondary path's
+    // queue is readable on this host, so the primary path is paced by the debt
+    // term alone. Enable with WIVRN_MULTIPATH_PACING=1 to retune.
+    bool pacing_enabled = false;
     // Granularity of the drain accounting; a burst bigger than the estimate
     // can carry in this window is debt.
     uint64_t pacing_window_us = 4'000;
