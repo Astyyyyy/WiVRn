@@ -18,6 +18,7 @@
  */
 
 #include "wivrn_sockets.h"
+#include "packet_audit.h"
 
 #include "crypto.h"
 #include <algorithm>
@@ -372,18 +373,31 @@ size_t wivrn::UDP::send_raw(serialization_packet && packet)
 		iovecs.emplace_back(span.data(), span.size());
 
 	if (ssize_t sent = ::writev(fd, iovecs.data(), iovecs.size()); sent >= 0)
+	{
+		packet_audit::single(fd, iovecs.data(), iovecs.size(), sent);
 		return sent;
+	}
 	throw std::system_error{errno, std::generic_category()};
 }
 
 size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
+{
+    const auto result = send_many_counted(packets);
+	// Legacy callers treat a partially submitted batch as lossy UDP.
+	// Preserve that policy, but return only the actual accepted bytes.
+	if (result.error and not result.submitted)
+		throw std::system_error{result.error, std::generic_category()};
+	return result.bytes;
+}
+
+wivrn::udp_batch_result wivrn::UDP::send_many_counted(std::span<serialization_packet> packets)
 {
 	thread_local std::vector<iovec> iovecs;
 	thread_local std::vector<mmsghdr> mmsgs;
 	thread_local std::vector<uint64_t> iv_counters;
 
 	if (packets.empty())
-		return 0;
+		return {};
 
 	iovecs.clear();
 	mmsgs.clear();
@@ -391,7 +405,6 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 
 	iv_counters.reserve(packets.size());
 
-	size_t sent = 0;
 	for (serialization_packet & packet: packets)
 	{
 		std::vector<std::span<uint8_t>> & data = packet;
@@ -413,7 +426,6 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 		for (const auto & span: data)
 		{
 			iovecs.emplace_back(span.data(), span.size_bytes());
-			sent += span.size();
 		}
 
 		if (encrypted)
@@ -428,10 +440,11 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 		j += mmsgs[i].msg_hdr.msg_iovlen;
 	}
 
-	// sendmmsg may not send all messages, just consider them as lost for UDP
-	if (sendmmsg(fd, mmsgs.data(), mmsgs.size(), 0) < 0)
-		throw std::system_error{errno, std::generic_category()};
-	return sent;
+	auto result = submit_udp_batch(mmsgs, [this](mmsghdr * first, unsigned count) {
+		return ::sendmmsg(fd, first, count, 0);
+	});
+	packet_audit::batch(fd, mmsgs.data(), result.submitted);
+	return result;
 }
 
 wivrn::deserialization_packet wivrn::TCP::receive_raw()

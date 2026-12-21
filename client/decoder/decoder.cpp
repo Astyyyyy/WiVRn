@@ -33,11 +33,14 @@ std::shared_ptr<wivrn::decoder> wivrn::decoder::make(
         vk::raii::Device & device,
         vk::raii::PhysicalDevice & phys_dev,
         uint32_t vk_queue_family_index,
-        const wivrn::to_headset::video_stream_description & description,
+        const wivrn::to_headset::video_stream_description & stream_description,
         uint8_t stream_index,
         std::weak_ptr<scenes::stream> scene,
         shard_accumulator * acc)
 {
+	auto description = stream_description;
+	if (description.packed_vertical and stream_index == 0)
+		description.height *= 2;
 	switch (description.codec[stream_index])
 	{
 		case h264:

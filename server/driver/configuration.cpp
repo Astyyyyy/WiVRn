@@ -150,9 +150,13 @@ configuration::encoder parse_encoder(const nlohmann::json & item)
 
 configuration::configuration()
 {
+	bool strict_stereo = false;
 	try
 	{
 		auto json = read_configuration();
+		strict_stereo = json.contains("stereo-layout");
+		if (strict_stereo)
+			stereo_layout = json.at("stereo-layout");
 
 		if (auto it = json.find("grip-surface"); it != json.end())
 		{
@@ -236,6 +240,8 @@ configuration::configuration()
 	catch (const std::exception & e)
 	{
 		U_LOG_E("Configuration file error: %s", e.what());
+		if (strict_stereo)
+			throw;
 	}
 }
 

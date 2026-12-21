@@ -111,6 +111,33 @@ public:
 		}
 	}
 
+	void send_video_batch(std::span<to_headset::video_stream_data_shard> shards, udp_batch_result & result)
+	{
+		result = {};
+		try
+		{
+			if (not active)
+				return;
+			if (not stream)
+				throw std::runtime_error("UDP video stream unavailable");
+			// Serialized spans can refer to shard metadata as well as payload.
+			// Both arrays stay valid until the final sendmmsg completes.
+			thread_local std::vector<serialization_packet> packets;
+			if (packets.size() < shards.size())
+				packets.resize(shards.size());
+			for (size_t i = 0; i < shards.size(); ++i)
+				decltype(stream)::serialize(packets[i], shards[i]);
+			result = stream.send_many_counted(std::span(packets).first(shards.size()));
+			if (result.error)
+				throw std::system_error{result.error, std::generic_category()};
+		}
+		catch (...)
+		{
+			active = false;
+			throw;
+		}
+	}
+
 	std::optional<from_headset::packets> poll_control(int timeout);
 
 	const from_headset::headset_info_packet & info()

@@ -43,6 +43,7 @@ struct vert_pc
 {
 	glm::ivec4 rgb_rect;
 	glm::ivec4 a_rect;
+	glm::vec4 rgb_bounds;
 	std::array<float, 4> scale;
 	std::array<float, 4> bias;
 };
@@ -426,9 +427,19 @@ void stream_defoveator::defoveate(vk::raii::CommandBuffer & command_buffer,
 		                             input.rect_a.offset.y,
 		                             input.rect_a.extent.width,
 		                             input.rect_a.extent.height),
+		        .rgb_bounds = glm::vec4(0, 0, 1, 1),
 		        .scale = scale,
 		        .bias = bias,
 		};
+
+		if (input.bounds_rgb.extent.width)
+		{
+			const auto & b = input.bounds_rgb;
+			const glm::vec2 size(input.rect_rgb.extent.width, input.rect_rgb.extent.height);
+			pc.rgb_bounds = glm::vec4(
+			        (glm::vec2(b.offset.x, b.offset.y) + 0.5f) / size,
+			        (glm::vec2(b.offset.x + b.extent.width, b.offset.y + b.extent.height) - 0.5f) / size);
+		}
 
 		device.updateDescriptorSets(descriptor_writes, {});
 

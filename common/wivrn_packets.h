@@ -845,6 +845,9 @@ struct video_stream_description
 	std::array<video_codec, 3> codec; // left, right, alpha
 	float frame_rate;
 	float refresh_rate;
+	// Colour stream 0 contains left above right; stream 1 is inactive.
+	// width/height remain per-eye; alpha stays at index 2.
+	bool packed_vertical = false;
 
 	bool operator==(const video_stream_description &) const = default;
 };

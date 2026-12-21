@@ -26,13 +26,45 @@
 #include "wivrn_packets.h"
 #include <algorithm>
 #include <arpa/inet.h>
+#include <charconv>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
 #include <poll.h>
 #include <regex>
+#include <string_view>
 #include <sys/socket.h>
 #include <variant>
 
 using namespace std::chrono_literals;
+// Experimental cap for the connected UDP stream, not the TCP control socket.
+// Linux fq enforces this rate without sleeping in the encoder thread.
+static void configure_stream_pacing(int fd)
+{
+	const char * env = std::getenv("WIVRN_STREAM_PACING_MBPS");
+	if (!env)
+		return;
+	std::string_view text(env);
+	uint64_t mbps = 0;
+	auto result = std::from_chars(text.data(), text.data() + text.size(), mbps);
+	if (result.ec != std::errc{} || result.ptr != text.data() + text.size() || mbps > 100000)
+		throw std::runtime_error("Invalid WIVRN_STREAM_PACING_MBPS (expected integer 0..100000)");
+	if (mbps == 0)
+		return;
+
+	uint64_t bytes_per_second = mbps * 125000;
+	if (setsockopt(fd, SOL_SOCKET, SO_MAX_PACING_RATE, &bytes_per_second, sizeof(bytes_per_second)) < 0)
+		throw std::system_error(errno, std::system_category(), "SO_MAX_PACING_RATE");
+	uint64_t effective = 0;
+	socklen_t len = sizeof(effective);
+	if (getsockopt(fd, SOL_SOCKET, SO_MAX_PACING_RATE, &effective, &len) < 0)
+		throw std::system_error(errno, std::system_category(), "getsockopt SO_MAX_PACING_RATE");
+	if (len != sizeof(effective) || effective != bytes_per_second)
+		throw std::runtime_error("Unexpected SO_MAX_PACING_RATE readback");
+	std::fprintf(stderr, "[network-r1] UDP stream pacing cap: %llu Mbps (%llu bytes/s); requires fq on egress\n",
+	             static_cast<unsigned long long>(mbps), static_cast<unsigned long long>(effective));
+}
 
 // Ignored until connection is established
 static void handle_event_from_main_loop(to_monado::stop) {}
@@ -263,6 +295,7 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 		client_address.sin6_port = htons(client_port);
 		stream.connect(client_address);
 		stream.set_send_buffer_size(1024 * 1024 * 5);
+		configure_stream_pacing(stream.get_fd());
 	}
 	else
 	{

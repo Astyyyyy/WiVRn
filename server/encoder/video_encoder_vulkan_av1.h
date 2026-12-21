@@ -92,6 +92,7 @@ protected:
 	const void * begin_coding_next(const void * next) override;
 
 	void send_idr_data() override;
+	std::span<uint8_t> filter_output(std::span<uint8_t> data) override;
 
 public:
 	static std::unique_ptr<video_encoder_vulkan_av1> create(wivrn::vk_bundle & vk,

@@ -53,6 +53,7 @@ struct configuration
 
 	std::array<encoder, 3> encoders; // left, right, alpha
 	std::optional<uint8_t> bit_depth;
+	std::string stereo_layout = "separate-eyes";
 	std::optional<std::array<float, 3>> grip_surface;
 	std::vector<std::string> application;
 	bool debug_gui = false;

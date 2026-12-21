@@ -17,6 +17,7 @@
  * along with this program.  If not, see <https://www.gnu.org/licenses/>.
  */
 #include "video_encoder_vulkan_av1.h"
+#include "av1_padding.h"
 
 #include "encoder/encoder_settings.h"
 #include "util/u_logging.h"
@@ -25,11 +26,53 @@
 #include <algorithm>
 #include <bit>
 #include <cstring>
+#include <cstdlib>
+#include <stdexcept>
 #include <limits>
 #include <numeric>
 
 namespace
 {
+enum class av1_cdf_mode
+{
+    baseline,
+    local,
+    static_cdf
+};
+
+av1_cdf_mode get_av1_cdf_mode()
+{
+    static const auto mode = [] {
+        const char *value = std::getenv("WIVRN_AV1_CDF_MODE");
+
+        if (!value || std::strcmp(value, "baseline") == 0)
+            return av1_cdf_mode::baseline;
+
+        if (std::strcmp(value, "local") == 0)
+            return av1_cdf_mode::local;
+
+        if (std::strcmp(value, "static") == 0)
+            return av1_cdf_mode::static_cdf;
+
+        throw std::runtime_error("Invalid WIVRN_AV1_CDF_MODE");
+    }();
+
+    return mode;
+}
+
+bool get_av1_integer_mv()
+{
+    static const bool enabled = [] {
+        const char *value = std::getenv("WIVRN_AV1_INTEGER_MV");
+        if (!value || std::strcmp(value, "0") == 0)
+            return false;
+        if (std::strcmp(value, "1") == 0)
+            return true;
+        throw std::runtime_error("Invalid WIVRN_AV1_INTEGER_MV");
+    }();
+    return enabled;
+}
+
 uint32_t align_div(uint32_t value, uint32_t divisor)
 {
 	return (value + divisor - 1) / divisor;
@@ -106,6 +149,13 @@ wivrn::video_encoder_vulkan_av1::video_encoder_vulkan_av1(
 		throw std::runtime_error("av1 encoder supports 8-bit or 10-bit only");
 
 	configure_from_caps(encode_av1_caps);
+
+    U_LOG_I("AV1 integer MV: %s",
+        get_av1_integer_mv() ? "enabled" : "disabled");
+
+    U_LOG_I("AV1 CDF mode: %s",
+        get_av1_cdf_mode() == av1_cdf_mode::baseline ? "baseline" :
+        get_av1_cdf_mode() == av1_cdf_mode::local ? "local" : "static");
 
 	level = select_level(aligned_extent.width, aligned_extent.height, settings.fps, encode_av1_caps.maxLevel);
 
@@ -501,7 +551,9 @@ void * wivrn::video_encoder_vulkan_av1::encode_info_next(uint32_t frame_num, siz
 
 	std_picture_info = {};
 	std_picture_info.flags.error_resilient_mode = is_keyframe ? 1u : 0u;
-	std_picture_info.flags.disable_cdf_update = 0;
+	const auto cdf_mode = get_av1_cdf_mode();
+    std_picture_info.flags.disable_cdf_update =
+        cdf_mode == av1_cdf_mode::static_cdf;
 	std_picture_info.flags.use_superres = 0;
 	// The coded frame is always aligned_extent, which is what the sequence header declares as
 	// max_frame_{width,height}, so the frame size is never overridden. Only the render size
@@ -510,17 +562,21 @@ void * wivrn::video_encoder_vulkan_av1::encode_info_next(uint32_t frame_num, siz
 	std_picture_info.flags.frame_size_override_flag = 0;
 	std_picture_info.flags.render_and_frame_size_different =
 	        (aligned_extent.width != extent.width or aligned_extent.height != extent.height) ? 1u : 0u;
-	std_picture_info.flags.allow_screen_content_tools = 0;
+	std_picture_info.flags.allow_screen_content_tools =
+        get_av1_integer_mv() ? 1u : 0u;
 	std_picture_info.flags.is_filter_switchable = 1;
 	// AV1 spec 5.9.2: both are inferred for intra frames, match what the decoder will derive
-	std_picture_info.flags.force_integer_mv = is_keyframe ? 1u : 0u;
+	std_picture_info.flags.force_integer_mv =
+        (is_keyframe || get_av1_integer_mv()) ? 1u : 0u;
 	std_picture_info.flags.buffer_removal_time_present_flag = 0;
 	std_picture_info.flags.allow_intrabc = 0;
 	std_picture_info.flags.frame_refs_short_signaling = 0;
-	std_picture_info.flags.allow_high_precision_mv = is_keyframe ? 0u : 1u;
+	std_picture_info.flags.allow_high_precision_mv =
+        (is_keyframe || get_av1_integer_mv()) ? 0u : 1u;
 	std_picture_info.flags.is_motion_mode_switchable = 0;
 	std_picture_info.flags.use_ref_frame_mvs = 0;
-	std_picture_info.flags.disable_frame_end_update_cdf = 0;
+	std_picture_info.flags.disable_frame_end_update_cdf =
+        cdf_mode != av1_cdf_mode::baseline;
 	std_picture_info.flags.allow_warped_motion = 0;
 	std_picture_info.flags.reduced_tx_set = 0;
 	std_picture_info.flags.skip_mode_present = 0;
@@ -602,7 +658,8 @@ void * wivrn::video_encoder_vulkan_av1::encode_info_next(uint32_t frame_num, siz
 
 	auto & i = dpb_std_info[slot];
 	i = {};
-	i.flags.disable_frame_end_update_cdf = 0;
+	i.flags.disable_frame_end_update_cdf =
+        std_picture_info.flags.disable_frame_end_update_cdf;
 	i.flags.segmentation_enabled = 0;
 	// Frame ids are not signalled, see current_frame_id above
 	i.RefFrameId = 0;
@@ -630,4 +687,16 @@ vk::ExtensionProperties wivrn::video_encoder_vulkan_av1::std_header_version()
 	strcpy(std_header_version.extensionName,
 	       VK_STD_VULKAN_VIDEO_CODEC_AV1_ENCODE_EXTENSION_NAME);
 	return std_header_version;
+}
+
+std::span<uint8_t> wivrn::video_encoder_vulkan_av1::filter_output(std::span<uint8_t> data)
+{
+    auto filtered = strip_av1_padding(data);
+    if (!filtered) {
+        U_LOG_W("AV1: malformed OBU stream; padding filter bypassed");
+        return data;
+    }
+    if (filtered->size() != data.size())
+        U_LOG_D("AV1: removed %zu padding bytes", data.size()-filtered->size());
+    return *filtered;
 }

@@ -84,6 +84,7 @@ class video_encoder_vulkan : public video_encoder
 protected:
 	const uint8_t num_dpb_slots;
 	vk::Extent3D aligned_extent;
+	const bool packed_vertical;
 	vk::VideoEncodeRateControlLayerInfoKHR rate_control_layer;
 	std::optional<vk::VideoEncodeRateControlInfoKHR> rate_control;
 
@@ -106,6 +107,7 @@ protected:
 	std::vector<uint8_t> get_encoded_parameters(void * next);
 
 	virtual void send_idr_data() = 0;
+	virtual std::span<uint8_t> filter_output(std::span<uint8_t> data) { return data; }
 
 	virtual std::vector<void *> setup_slot_info(size_t dpb_size) = 0;
 	virtual void * encode_info_next(uint32_t frame_num, size_t slot, std::optional<int32_t> reference_slot) = 0;

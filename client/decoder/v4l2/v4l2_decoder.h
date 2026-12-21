@@ -11,9 +11,11 @@
 #pragma once
 
 #include "decoder/decoder.h"
+#include "allocation_policy.h"
 #include "wivrn_sockets.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -64,16 +66,20 @@ private:
 	struct capture_buffer
 	{
 		std::vector<size_t> plane_lengths;
+		wivrn::fd_base exported_dma_fd;
 		vk::raii::DeviceMemory memory = nullptr;
 		vk::raii::Image image = nullptr;
 		vk::raii::ImageView image_view = nullptr;
 		vk::ImageLayout current_layout = vk::ImageLayout::eUndefined;
 		bool held_by_vulkan = false;
+		bool queued = false;
 	};
 
 	struct pending_frame
 	{
 		uint64_t timestamp = 0;
+		uint64_t ready_ns = 0;
+		uint64_t submit_ns = 0;
 		wivrn::from_headset::feedback feedback;
 		wivrn::to_headset::video_stream_data_shard::view_info_t view_info;
 	};
@@ -98,6 +104,7 @@ private:
 	vk::raii::Sampler ycbcr_sampler = nullptr;
 	vk::Format capture_vk_format = vk::Format::eUndefined;
 
+	const capture_allocation_backend allocation_backend;
 	wivrn::fd_base fd;
 	std::vector<output_buffer> output_buffers;
 	std::vector<capture_buffer> capture_buffers;
@@ -119,6 +126,10 @@ private:
 
 	uint64_t next_timestamp = 1;
 	unsigned int queued_output_count = 0;
+	unsigned int queued_capture_count = 0;
+	const unsigned int capture_active = parse_capture_active(std::getenv("WIVRN_V4L2_CAPTURE_ACTIVE"));
+	const unsigned int output_limit = parse_output_limit(std::getenv("WIVRN_V4L2_OUTPUT_LIMIT"));
+	const bool timing_enabled = std::getenv("WIVRN_V4L2_TIMING") && std::string_view(std::getenv("WIVRN_V4L2_TIMING")) == "1";
 	uint32_t capture_width = 0;
 	uint32_t capture_height = 0;
 	uint32_t capture_bytesperline = 0;
@@ -140,10 +151,15 @@ private:
 	void teardown_capture_queue();
 	void setup_ycbcr_sampler();
 	void import_capture_buffer(unsigned int index, const std::vector<size_t> & plane_lengths);
+	void allocate_capture_buffer(unsigned int index);
+	void finish_capture_buffer(unsigned int index, vk::raii::Image image, vk::raii::DeviceMemory memory,
+	                           const std::vector<size_t> & plane_lengths, wivrn::fd_base exported_fd = {});
+	uint32_t capture_memory_type() const;
 	void initialize_capture_ownership();
 	void queue_capture_buffer(unsigned int index);
 	void release_capture_buffer(unsigned int index);
 	void recycle_capture_buffers();
+	void refill_capture_buffers();
 	void handle_events();
 	void reclaim_output_buffers();
 	void drain_capture();

@@ -31,6 +31,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <string>
 #include <vulkan/vulkan_raii.hpp>
 
 namespace wivrn
@@ -104,6 +105,12 @@ private:
 
 	to_headset::video_stream_data_shard::timing_info_t timing_info;
 	clock_offset clock;
+	// Per-frame UDP submission ledger, buffered to avoid per-shard logging.
+	uint64_t audit_generated = 0, audit_submitted = 0, audit_bytes = 0;
+	uint64_t audit_calls = 0, audit_partials = 0, audit_errors = 0, audit_control = 0;
+	unsigned audit_records = 0;
+	std::string audit_log;
+	void flush_network_audit();
 
 	std::ofstream video_dump;
 

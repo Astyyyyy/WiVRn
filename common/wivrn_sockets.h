@@ -20,6 +20,7 @@
 #pragma once
 
 #include "crypto.h"
+#include "udp_send_batch.h"
 #include "wivrn_serialization.h"
 
 #include <atomic>
@@ -117,6 +118,7 @@ public:
 	std::pair<wivrn::deserialization_packet, sockaddr_in6> receive_from_raw();
 	size_t send_raw(serialization_packet && packet);
 	size_t send_many_raw(std::span<serialization_packet> packets);
+	udp_batch_result send_many_counted(std::span<serialization_packet> packets);
 
 	void connect(sockaddr_in6 address);
 	void connect(sockaddr_in address);

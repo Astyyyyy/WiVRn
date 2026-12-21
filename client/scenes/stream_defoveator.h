@@ -70,6 +70,8 @@ public:
 		vk::Sampler sampler_a;
 		vk::Rect2D rect_a;
 		vk::ImageLayout layout_a;
+		// Optional coded eye bounds inside a padded decoded image.
+		vk::Rect2D bounds_rgb{};
 	};
 
 	stream_defoveator(

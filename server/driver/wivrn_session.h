@@ -213,6 +213,19 @@ public:
 		}
 	}
 
+	void send_video_batch(std::span<to_headset::video_stream_data_shard> shards, udp_batch_result & result)
+	{
+		try
+		{
+			connection->send_video_batch(shards, result);
+		}
+		catch (...)
+		{
+			*net_exception.lock() = std::current_exception();
+			throw;
+		}
+	}
+
 	template <typename T>
 	void send_control(T && packet)
 	{

@@ -1,3 +1,7 @@
+#include "util/u_logging.h"
+#include <cstdlib>
+#include <limits>
+#include <stdexcept>
 /*
  * WiVRn VR streaming
  * Copyright (C) 2024  Guillaume Meunier <guillaume.meunier@centraliens.net>
@@ -334,6 +338,29 @@ std::unique_ptr<wivrn::video_encoder_vulkan_h265> wivrn::video_encoder_vulkan_h2
 
 	if ((syntax_flags & VK_VIDEO_ENCODE_H265_STD_SAMPLE_ADAPTIVE_OFFSET_ENABLED_FLAG_SET_BIT_KHR) != 0)
 		self->sample_adaptive_offset_enabled = true;
+
+
+    if (const char *value = std::getenv("WIVRN_VULKAN_MAX_AU_BYTES"))
+    {
+        char *end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+
+        if (end == value || *end != '\0' ||
+            parsed > std::numeric_limits<uint32_t>::max())
+            throw std::runtime_error("Invalid WIVRN_VULKAN_MAX_AU_BYTES");
+
+        const uint32_t limit = static_cast<uint32_t>(parsed);
+
+        if (limit && !self->rate_control)
+            throw std::runtime_error("Maximum AU size requires rate control");
+
+        self->rc_layer_h265.useMaxFrameSize = limit != 0;
+        self->rc_layer_h265.maxFrameSize.frameISize = limit;
+        self->rc_layer_h265.maxFrameSize.framePSize = limit;
+        self->rc_layer_h265.maxFrameSize.frameBSize = limit;
+
+        U_LOG_I("Vulkan H265 maximum AU: %u bytes", limit);
+    }
 
 	self->rate_control_layer.pNext = &self->rc_layer_h265;
 #ifdef VK_KHR_video_encode_intra_refresh

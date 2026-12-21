@@ -34,6 +34,7 @@
 #include "audio/audio.h"
 #include "boost/pfr/core.hpp"
 #include "decoder/shard_accumulator.h"
+#include "decoder/retire_images.h"
 #include "inplace_vector.hpp"
 #include "spdlog/spdlog.h"
 #include "utils/i18n.h"
@@ -611,6 +612,16 @@ scenes::stream::~stream()
 
 	if (network_thread.joinable())
 		network_thread.join();
+
+	// Decoder images may still be sampled by the last submitted defoveation.
+	// Release handles only after GPU completion, while their decoders are alive.
+	try
+	{
+		if (*fence && device.waitForFences(*fence, true, UINT64_MAX) != vk::Result::eSuccess)
+			throw std::runtime_error("Stream teardown fence wait failed");
+	}
+	catch (const std::exception & e) { spdlog::warn("Stream teardown GPU wait: {}", e.what()); }
+	current_blit_handles.fill(nullptr);
 }
 
 void scenes::stream::push_blit_handle(shard_accumulator * decoder, std::shared_ptr<shard_accumulator::blit_handle> handle)
@@ -631,7 +642,7 @@ void scenes::stream::push_blit_handle(shard_accumulator * decoder, std::shared_p
 			std::swap(handle, decoders[stream].latest_frames[handle->feedback.frame_index % decoders[stream].latest_frames.size()]);
 		}
 
-		if (state_ != state::streaming and not(decoders[0].empty() or decoders[1].empty()))
+		if (state_ != state::streaming and not(decoders[0].empty() or (not video_stream_description->packed_vertical and decoders[1].empty())))
 		{
 			set_state(state::streaming);
 			spdlog::info("Stream scene ready at t={}", instance.now());
@@ -663,6 +674,8 @@ std::array<std::shared_ptr<shard_accumulator::blit_handle>, 3> scenes::stream::c
 	const bool alpha = decoders[0].latest_frames[0] and decoders[0].latest_frames[0]->view_info.alpha;
 	for (size_t i = 0; i < view_count + alpha; ++i)
 	{
+		if (not decoders[i].decoder)
+			continue;
 		if (i == 0)
 		{
 			for (const auto & h: decoders[i].latest_frames)
@@ -700,7 +713,7 @@ std::array<std::shared_ptr<shard_accumulator::blit_handle>, 3> scenes::stream::c
 		auto frame_index = (*min)->feedback.frame_index;
 		for (auto [i, decoder]: utils::enumerate(decoders))
 		{
-			if (alpha or i < view_count)
+			if (decoder.decoder and (alpha or i < view_count))
 				result[i] = decoder.frame(frame_index);
 		}
 	}
@@ -722,7 +735,7 @@ std::array<std::shared_ptr<shard_accumulator::blit_handle>, 3> scenes::stream::c
 
 		for (auto [i, decoder]: utils::enumerate(decoders))
 		{
-			if (alpha or i < view_count)
+			if (decoder.decoder and (alpha or i < view_count))
 			{
 				auto min = std::ranges::min_element(decoder.latest_frames,
 				                                    std::ranges::less{},
@@ -841,7 +854,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	last_display_time = frame_state.predictedDisplayTime;
 
 	std::shared_lock lock(decoder_mutex);
-	if (not frame_state.shouldRender or decoders[0].empty() or decoders[1].empty() or state_ == state::shutdown)
+	if (not frame_state.shouldRender or decoders[0].empty() or (not video_stream_description->packed_vertical and decoders[1].empty()) or state_ == state::shutdown)
 	{
 		// TODO: stop/restart video stream
 		session.begin_frame();
@@ -897,7 +910,7 @@ void scenes::stream::render(const XrFrameState & frame_state)
 	int32_t max_height = 0;
 	for (size_t i = 0; i < view_count; ++i)
 	{
-		auto & blit_handle = current_blit_handles[i];
+		auto & blit_handle = current_blit_handles[video_stream_description->packed_vertical ? 0 : i];
 		if (!blit_handle)
 			continue;
 
@@ -1012,6 +1025,23 @@ void scenes::stream::render(const XrFrameState & frame_state)
 			        },
 			        .layout_rgb = blit_handle->current_layout,
 			};
+			if (video_stream_description->packed_vertical)
+			{
+				// Both eye inputs reference one handle, kept only in slot 0.
+				// Lifetime, ownership, semaphores and feedback iterate handles once.
+				for (size_t eye = 0; eye < view_count; ++eye)
+				{
+					foveation[eye] = blit_handle->view_info.foveation[eye];
+					pose[eye] = blit_handle->view_info.pose[eye];
+					fov[eye] = blit_handle->view_info.fov[eye];
+					images[eye] = images[0];
+					images[eye].rect_rgb.offset.y = eye * video_stream_description->height;
+					images[eye].bounds_rgb = vk::Rect2D{
+					        .offset = {0, int32_t(eye * video_stream_description->height)},
+					        .extent = {video_stream_description->width, video_stream_description->height},
+					};
+				}
+			}
 		}
 		else
 		{
@@ -1311,14 +1341,33 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
 		on_battery_update(device, battery_monitor.get_battery_status(device));
 	}
 
+	// Declared before the lock so exception unwinding also unlocks before
+	// retired decoder destructors stop/join workers making scene callbacks.
+	std::array<accumulator_images, decoder_count> retired;
 	std::unique_lock lock(decoder_mutex);
 	if (video_stream_description == description)
 		return;
+	if (description.packed_vertical and
+	    ((description.codec[0] != video_codec::h265 and description.codec[0] != video_codec::av1) or
+	     description.height > UINT16_MAX / 2))
+		throw std::runtime_error("Invalid packed stereo stream description");
+	spdlog::info("Stereo layout: {}; active colour decoders: {}; per-eye: {}x{}",
+	             description.packed_vertical ? "packed-vertical" : "separate-eyes",
+	             description.packed_vertical ? 1 : 2, description.width, description.height);
 	spdlog::info("Creating decoders, size {}x{}", description.width, description.height);
+	retired = retire_decoder_images(decoders, current_blit_handles, frames_mutex, [this] {
+		if (*fence && device.waitForFences(*fence, true, UINT64_MAX) != vk::Result::eSuccess)
+			throw std::runtime_error("Decoder reconfiguration fence wait failed");
+	});
 	video_stream_description = description;
 
 	for (const auto & [stream_index, item]: utils::enumerate(decoders))
 	{
+		if (description.packed_vertical and stream_index == 1)
+		{
+			item = accumulator_images{};
+			continue;
+		}
 		item = accumulator_images{
 		        .decoder = std::make_unique<shard_accumulator>(device, physical_device, instance, queue_family_index, description, weak_from_this(), stream_index),
 		};
@@ -1326,6 +1375,9 @@ void scenes::stream::setup(const to_headset::video_stream_description & descript
 
 	if (defoveator)
 		defoveator->reset_pipelines();
+	lock.unlock();
+	// retired frames are destroyed before their owning decoders, after the
+	// GPU wait and outside decoder_mutex. No old worker callback can deadlock.
 }
 
 void scenes::stream::setup_reprojection_swapchain(uint32_t swapchain_width, uint32_t swapchain_height, bool foveation)

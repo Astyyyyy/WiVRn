@@ -41,6 +41,7 @@ layout(set = 0, binding = 2) uniform writeonly restrict image2DArray luma;
 layout(set = 0, binding = 3) uniform writeonly restrict image2DArray chroma;
 
 layout(constant_id = 0) const int alpha_width = 0;
+layout(constant_id = 1) const uint packed_vertical = 0;
 
 const mat3 color_space = mat3(
 //         R        G        B
@@ -129,14 +130,16 @@ void main()
 	colour /= max(count, 1);
 	colour.xyz = rgb_to_ycbcr(from_linear_to_srgb(colour.rgb));
 
-	imageStore(luma, ivec3(ix, iy, iz), vec4(colour.x));
+	uint layer = packed_vertical != 0 ? 0 : iz;
+	uint output_y = iy + (packed_vertical != 0 ? iz * uint(imageSize(luma).y / 2) : 0);
+	imageStore(luma, ivec3(ix, output_y, layer), vec4(colour.x));
 
 	vec4 sum = colour + subgroupShuffleDown(colour, 1) + subgroupShuffleDown(colour, 2) + subgroupShuffleDown(colour, 3);
 
 	if ((id % 4)== 0)
 	{
 		// actual chroma
-		imageStore(chroma, ivec3(ix/2, iy/2, iz), vec4(sum.y, sum.z, 0, 0) / 4);
+		imageStore(chroma, ivec3(ix/2, output_y/2, layer), vec4(sum.y, sum.z, 0, 0) / 4);
 
 		if (alpha_width > 0)
 		{

@@ -1,3 +1,4 @@
+#include <cstdlib>
 /*
  * WiVRn VR streaming
  * Copyright (C) 2024  Patrick Nicolas <patricknicolas@laposte.net>
@@ -170,7 +171,8 @@ wivrn::video_encoder_vulkan::video_encoder_vulkan(
         vk(vk),
         encode_queue(vk.encode_queues[stream_idx % vk.encode_queues.size()]),
         encode_caps(patch_capabilities(in_encode_caps)),
-        num_dpb_slots(std::min(video_caps.maxDpbSlots, 16u))
+        num_dpb_slots(std::min(video_caps.maxDpbSlots, 16u)),
+        packed_vertical(settings.packed_vertical)
 {
 	if (not std::get<vk::PhysicalDeviceVulkan12Features>(vk.feat).timelineSemaphore)
 		throw std::runtime_error("Cannot use vulkan video encode without timeline semaphores");
@@ -203,11 +205,31 @@ wivrn::video_encoder_vulkan::video_encoder_vulkan(
 	        .frameRateNumerator = uint32_t(settings.fps * 1'000'000),
 	        .frameRateDenominator = 1'000'000,
 	};
+
+    // Experimental low-latency rate control.
+    // Preserve upstream behaviour unless explicitly overridden.
+    uint32_t vbv_ms = 1000;
+    if (const char* value = std::getenv("WIVRN_VULKAN_VBV_MS"))
+    {
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(value, &end, 10);
+        if (end == value || *end != '\0' ||
+            parsed < 1 || parsed > 10000)
+            throw std::runtime_error("Invalid WIVRN_VULKAN_VBV_MS");
+
+        vbv_ms = static_cast<uint32_t>(parsed);
+    }
+
+    const uint32_t initial_vbv_ms = vbv_ms / 2;
+
+    U_LOG_I("Vulkan rate control: VBV=%u ms, initial=%u ms",
+            vbv_ms, initial_vbv_ms);
+
 	rate_control = vk::VideoEncodeRateControlInfoKHR{
 	        .layerCount = 1,
 	        .pLayers = &rate_control_layer,
-	        .virtualBufferSizeInMs = 1'000,
-	        .initialVirtualBufferSizeInMs = 500,
+	        .virtualBufferSizeInMs = vbv_ms,
+	        .initialVirtualBufferSizeInMs = initial_vbv_ms,
 	};
 
 	if (encode_caps.rateControlModes & vk::VideoEncodeRateControlModeFlagBitsKHR::eCbr)
@@ -251,6 +273,12 @@ void wivrn::video_encoder_vulkan::init(const vk::VideoCapabilitiesKHR & video_ca
 	        .pProfiles = &video_profile,
 	};
 
+	if (aligned_extent.width < video_caps.minCodedExtent.width or
+	    aligned_extent.height < video_caps.minCodedExtent.height or
+	    aligned_extent.width > video_caps.maxCodedExtent.width or
+	    aligned_extent.height > video_caps.maxCodedExtent.height)
+		throw std::runtime_error("Vulkan coded extent exceeds encoder capabilities");
+
 	// Input image
 	vk::VideoFormatPropertiesKHR picture_format = select_video_format(
 	        vk.physical_device,
@@ -258,6 +286,9 @@ void wivrn::video_encoder_vulkan::init(const vk::VideoCapabilitiesKHR & video_ca
 	                .pNext = &video_profile_list,
 	                .imageUsage = vk::ImageUsageFlagBits::eVideoEncodeSrcKHR,
 	        });
+
+	if (packed_vertical and picture_format.format != vk::Format::eG10X6B10X6R10X62Plane420Unorm3Pack16)
+		throw std::runtime_error("Packed stereo requires a 10-bit Vulkan encode input format");
 
 	if (picture_format.format != vk::Format::eG8B8R82Plane420Unorm && picture_format.format != vk::Format::eG10X6B10X6R10X62Plane420Unorm3Pack16)
 		throw std::runtime_error("Unsupported format " +
@@ -267,6 +298,8 @@ void wivrn::video_encoder_vulkan::init(const vk::VideoCapabilitiesKHR & video_ca
 	if (not((picture_format.imageCreateFlags & vk::ImageCreateFlagBits::eMutableFormat) and
 	        (picture_format.imageCreateFlags & vk::ImageCreateFlagBits::eExtendedUsage)))
 	{
+		if (packed_vertical)
+			throw std::runtime_error("Packed stereo requires direct Vulkan encode input without a surface copy");
 		// NVIDIA case: we can't use the same image for shaders and encode
 		if (not(picture_format.imageUsageFlags & vk::ImageUsageFlagBits::eTransferDst))
 			throw std::runtime_error("Missing image flags for vulkan video encode");
@@ -1152,10 +1185,12 @@ std::optional<wivrn::video_encoder::data> wivrn::video_encoder_vulkan::encode(ui
 
 	void * mapped = slot_item.host_buffer ? slot_item.host_buffer.map() : slot_item.output_buffer.map();
 
+	auto filtered = filter_output(std::span(static_cast<uint8_t *>(mapped), size));
+	if (filtered.empty()) return {};
 	slot_item.busy = true;
 	return data{
 	        .encoder = this,
-	        .span = std::span(((uint8_t *)mapped), size),
+	        .span = filtered,
 	        .mem = std::shared_ptr<void>(&slot_item.busy,
 	                                     [](auto * b) {*b = false;b->notify_all(); }),
 	        .prefer_control = slot_item.idr,

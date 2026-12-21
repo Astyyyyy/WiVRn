@@ -24,6 +24,9 @@
 
 #include "encoder_settings.h"
 #include "os/os_time.h"
+#include "util/u_logging.h"
+#include <array>
+#include <algorithm>
 #include "utils/wivrn_trace.h"
 #include "wivrn_config.h"
 
@@ -212,6 +215,15 @@ video_encoder::~video_encoder()
 {
 	if (shared_sender)
 		shared_sender->wait_idle(this);
+	flush_network_audit();
+}
+
+void video_encoder::flush_network_audit()
+{
+	if (audit_records)
+		U_LOG_I("R2_TX stream=%u records=%s", unsigned(stream_idx), audit_log.c_str());
+	audit_log.clear();
+	audit_records = 0;
 }
 
 void video_encoder::on_feedback(const from_headset::feedback & feedback)
@@ -285,6 +297,8 @@ void video_encoder::encode(wivrn_session & cnx,
 	shard.stream_item_idx = stream_idx;
 	shard.frame_idx = frame_index;
 	shard.shard_idx = 0;
+	audit_generated = audit_submitted = audit_bytes = 0;
+	audit_calls = audit_partials = audit_errors = audit_control = 0;
 	shard.view_info = view_info;
 	shard.timing_info.reset();
 
@@ -306,51 +320,101 @@ void video_encoder::SendData(std::span<uint8_t> data, bool end_of_frame, bool co
 		wivrn::trace::cpu_begin(wivrn::trace::cpu_track::network, stream_idx, shard.frame_idx, "SendData");
 		timing_info.send_begin = clock.to_headset(os_monotonic_get_ns());
 	}
-	if (end_of_frame)
-	{
-		timing_info.send_end = clock.to_headset(os_monotonic_get_ns());
-		if (not timing_info.encode_end)
-			timing_info.encode_end = timing_info.send_end;
-	}
 	if (video_dump)
 		video_dump.write((char *)data.data(), data.size());
 
-	ssize_t max_payload_size = (cnx->has_stream() and not control) ? to_headset::video_stream_data_shard::max_payload_size : std::numeric_limits<uint32_t>::max();
+	const bool udp = cnx->has_stream() and not control;
+	wivrn::trace::cpu_instant(wivrn::trace::cpu_track::network, udp ? "SendData_udp" : "SendData_tcp", shard.frame_idx, stream_idx);
+	const size_t max_payload_size = udp ? to_headset::video_stream_data_shard::max_payload_size : std::numeric_limits<uint32_t>::max();
+	// Bound syscall bursts. Flush each NAL before its backing storage can expire.
+	constexpr size_t batch_size = 16;
+	std::array<to_headset::video_stream_data_shard, batch_size> batch;
+	size_t used = 0;
+	auto flush = [&] {
+		if (not used)
+			return;
+		udp_batch_result result;
+		try
+		{
+			cnx->send_video_batch(std::span(batch).first(used), result);
+		}
+		catch (...)
+		{
+			++audit_errors;
+		}
+		audit_submitted += result.submitted;
+		audit_bytes += result.bytes;
+		audit_calls += result.calls;
+		audit_partials += result.partials;
+		used = 0;
+	};
 
 	auto begin = data.begin();
 	auto end = data.end();
 	while (begin != end)
 	{
-		const size_t payload_size = std::max(0z, max_payload_size - ssize_t(serialized_size(shard.view_info)));
-		auto next = std::min(end, begin + payload_size);
-		if (next == end)
+		const size_t view_size = serialized_size(shard.view_info);
+		const size_t payload_size = max_payload_size > view_size ? max_payload_size - view_size : 0;
+		assert(payload_size > 1);
+		auto next = begin + std::min<size_t>(payload_size, std::distance(begin, end));
+		if (next == end and end_of_frame)
 		{
-			if (end_of_frame)
+			if (serialized_size(timing_info) + size_t(std::distance(begin, next)) > payload_size)
+				--next;
+			else
 			{
-				if (serialized_size(timing_info) + std::distance(begin, next) <= max_payload_size)
-					shard.timing_info = timing_info;
-				else
-					--next;
+				// A timestamp on the final datagram cannot include its own syscall.
+				// Flush preceding datagrams first, then stamp just before the final one.
+				flush();
+				timing_info.send_end = clock.to_headset(os_monotonic_get_ns());
+				if (not timing_info.encode_end)
+					timing_info.encode_end = timing_info.send_end;
+				shard.timing_info = timing_info;
 			}
 		}
 		shard.payload = {begin, next};
-		try
+		if (udp)
 		{
-			if (control)
-				cnx->send_control(to_headset::video_stream_data_shard{shard});
-			else
-				cnx->send_stream(to_headset::video_stream_data_shard{shard});
+			++audit_generated;
+			batch[used++] = shard;
+			if (used == batch_size)
+				flush();
 		}
-		catch (...)
+		else
 		{
-			// Ignore network errors
+			++audit_control; // TCP path is deliberately not counted as UDP submission.
+			try
+			{
+				if (control)
+				{
+					wivrn::trace::scope tcp_write(wivrn::trace::cpu_track::network, stream_idx, shard.frame_idx, "SendData_tcp_write");
+					cnx->send_control(to_headset::video_stream_data_shard{shard});
+				}
+				else
+					cnx->send_stream(to_headset::video_stream_data_shard{shard});
+			}
+			catch (...)
+			{
+				++audit_errors;
+			}
 		}
 		++shard.shard_idx;
 		shard.view_info.reset();
 		begin = next;
 	}
+	flush();
 	if (end_of_frame)
+	{
 		wivrn::trace::cpu_end(wivrn::trace::cpu_track::network, stream_idx, shard.frame_idx, "SendData");
+		// frame:generated:submitted:bytes:calls:partials:errors:tcp_attempts
+		if (audit_records)
+			audit_log += ',';
+		audit_log += std::to_string(shard.frame_idx);
+		for (auto value : {audit_generated, audit_submitted, audit_bytes, audit_calls, audit_partials, audit_errors, audit_control})
+			audit_log += ':' + std::to_string(value);
+		if (++audit_records >= 16)
+			flush_network_audit();
+	}
 }
 
 } // namespace wivrn

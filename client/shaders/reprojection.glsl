@@ -22,6 +22,7 @@ layout(push_constant) uniform pc
 {
 	ivec4 rgb_rect;
 	ivec4 a_rect;
+	vec4 rgb_bounds;
 	vec4 scale;
 	vec4 bias;
 };
@@ -78,10 +79,10 @@ void main()
 		float d = a.x - 0.5;
 		if (abs(d) *a_rect.z < 1)
 			a.x += (d > 0 ? 1 : -1)  / float(a_rect.z);
-		outColor = vec4(texture(rgb[0], inUV.xy).rgb, texture(rgb[1], a).r);
+		outColor = vec4(texture(rgb[0], clamp(inUV.xy, rgb_bounds.xy, rgb_bounds.zw)).rgb, texture(rgb[1], a).r);
 	}
 	else
-		outColor = texture(rgb[0], inUV.xy).rgba;
+		outColor = texture(rgb[0], clamp(inUV.xy, rgb_bounds.xy, rgb_bounds.zw)).rgba;
 
 	if (do_srgb)
 	{

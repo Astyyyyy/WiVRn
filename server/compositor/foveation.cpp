@@ -110,10 +110,11 @@ vk::raii::PipelineLayout make_layout(wivrn::vk_bundle & vk, vk::DescriptorSetLay
 	return res;
 }
 
-std::array<vk::raii::Pipeline, 2> make_pipelines(wivrn::vk_bundle & vk, vk::PipelineLayout layout, int32_t alpha_width)
+std::array<vk::raii::Pipeline, 2> make_pipelines(wivrn::vk_bundle & vk, vk::PipelineLayout layout, int32_t alpha_width, bool packed_vertical)
 {
 	auto shader = vk.load_shader("foveation");
-	auto spc = make_specialization_constants(alpha_width);
+	auto colour_spc = make_specialization_constants(int32_t(0), uint32_t(packed_vertical));
+	auto spc = make_specialization_constants(int32_t(alpha_width), uint32_t(packed_vertical));
 	std::array res{
 	        vk::raii::Pipeline{
 	                vk.device,
@@ -123,6 +124,7 @@ std::array<vk::raii::Pipeline, 2> make_pipelines(wivrn::vk_bundle & vk, vk::Pipe
 	                                .stage = vk::ShaderStageFlagBits::eCompute,
 	                                .module = *shader,
 	                                .pName = "main",
+	                                .pSpecializationInfo = colour_spc,
 	                        },
 	                        .layout = layout,
 	                },
@@ -343,7 +345,7 @@ void foveation::compute_params()
 	}
 }
 
-foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size) :
+foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size, bool packed_vertical) :
         foveated_size(foveated_size),
         gpu_buffer(
                 bundle.device,
@@ -359,7 +361,7 @@ foveation::foveation(wivrn::vk_bundle & bundle, vk::Extent3D foveated_size) :
         sampler(make_sampler(bundle)),
         ds_layout(make_ds_layout(bundle)),
         layout(make_layout(bundle, ds_layout)),
-        pipeline(make_pipelines(bundle, layout, foveated_size.width / 2)),
+        pipeline(make_pipelines(bundle, layout, foveated_size.width / 2, packed_vertical)),
         descriptor_pool(make_ds_pool(bundle)),
         descriptor_set(bundle.device.allocateDescriptorSets(vk::DescriptorSetAllocateInfo{
                 .descriptorPool = descriptor_pool,

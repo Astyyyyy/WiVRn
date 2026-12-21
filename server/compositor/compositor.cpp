@@ -417,6 +417,8 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	for (auto & encoder: encoders)
 	{
+		if (not encoder)
+			continue;
 		if (encoder->stream_idx == 2 and not view_info.alpha)
 			continue;
 		else if (encoder->need_transfer or encoder->target_queue == vk.queue.family_index)
@@ -481,6 +483,8 @@ xrt_result_t compositor::layer_commit(xrt_graphics_sync_handle_t sync_handle)
 
 	for (auto & encoder: encoders)
 	{
+		if (not encoder)
+			continue;
 		if (encoder->stream_idx == 2 and not view_info.alpha)
 			continue;
 		encoder->present_image(
@@ -630,7 +634,7 @@ void compositor::encoder_work(std::stop_token tok)
 		{
 			for (auto & encoder: encoders)
 			{
-				if (encoder->stream_idx < 2 or image.view_info.alpha)
+				if (encoder and (encoder->stream_idx < 2 or image.view_info.alpha))
 					encoder->encode(session, image.view_info, image.frame_index);
 			}
 		}
@@ -647,8 +651,9 @@ void compositor::send_video_stream_description()
 {
 	to_headset::video_stream_description desc{
 	        .width = uint16_t(images[0].image.info().extent.width),
-	        .height = uint16_t(images[0].image.info().extent.height),
+	        .height = settings[1].height,
 	        .frame_rate = settings[0].fps,
+	        .packed_vertical = settings[0].packed_vertical,
 	};
 	get_display_refresh_rate(&desc.refresh_rate);
 	static_assert(std::tuple_size_v<decltype(settings)> == std::tuple_size_v<decltype(desc.codec)>);
@@ -691,7 +696,7 @@ compositor::compositor(wivrn_session & session) :
         frame_rate(settings[0].fps),
         pacer(U_TIME_1S_IN_NS / frame_rate),
         squasher(vk, render_extent(session.get_info())),
-        foveation(vk, images[0].image.info().extent)
+        foveation(vk, vk::Extent3D{settings[1].width, settings[1].height, 1}, settings[0].packed_vertical)
 {
 	comp_base * c_base = this;
 	// Ensure we can safely cast pointers
@@ -744,9 +749,13 @@ compositor::compositor(wivrn_session & session) :
 	if (xret != XRT_SUCCESS)
 		throw std::runtime_error("comp_swapchain_shared_init failed");
 
+	U_LOG_I("Stereo layout: %s; active colour encoders: %d; per-eye: %ux%u",
+	        settings[0].packed_vertical ? "packed-vertical" : "separate-eyes",
+	        settings[0].packed_vertical ? 1 : 2, settings[1].width, settings[1].height);
 	print_encoders(settings);
 	for (auto [i, settings]: std::ranges::enumerate_view(settings))
-		encoders[i] = video_encoder::create(vk, settings, i);
+		if (settings.active)
+			encoders[i] = video_encoder::create(vk, settings, i);
 	send_video_stream_description();
 
 	u_var_add_root(this, "Compositor", false);
@@ -797,7 +806,8 @@ xrt_system_compositor_info compositor::sys_info() const
 void compositor::set_bitrate(uint32_t bitrate)
 {
 	for (auto & encoder: encoders)
-		encoder->set_bitrate(bitrate);
+		if (encoder)
+			encoder->set_bitrate(bitrate);
 }
 
 void compositor::set_framerate(float hz)
@@ -807,7 +817,8 @@ void compositor::set_framerate(float hz)
 	U_LOG_IFL_D(log_level, "Framerate change from %.0f to %.0f", frame_rate.load(), hz);
 	pacer.set_frame_duration(U_TIME_1S_IN_NS / hz);
 	for (auto & encoder: encoders)
-		encoder->set_framerate(hz);
+		if (encoder)
+			encoder->set_framerate(hz);
 }
 
 void compositor::update_foveation(const from_headset::foveation & packet)
@@ -818,14 +829,15 @@ void compositor::update_foveation(const from_headset::foveation & packet)
 void compositor::resume()
 {
 	for (auto & encoder: encoders)
-		encoder->reset();
+		if (encoder)
+			encoder->reset();
 	send_video_stream_description();
 }
 
 void compositor::on_feedback(const from_headset::feedback & feedback, const clock_offset & o)
 {
 	uint8_t stream = feedback.stream_index;
-	if (stream >= encoders.size())
+	if (stream >= encoders.size() or not encoders[stream])
 		return;
 	encoders[stream]->on_feedback(feedback);
 	if (not o)

@@ -71,7 +71,7 @@ class foveation
 	        std::array<xrt_fov, 2> src_fov);
 
 public:
-	foveation(wivrn::vk_bundle &, vk::Extent3D foveated_size);
+	foveation(wivrn::vk_bundle &, vk::Extent3D foveated_size, bool packed_vertical = false);
 
 	void update_foveation(const from_headset::foveation &);
 

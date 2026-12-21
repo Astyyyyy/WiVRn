@@ -50,7 +50,7 @@ static void split_bitrate(std::array<wivrn::encoder_settings, 3> & encoders, uin
 	double total_weight = 0;
 	for (auto [i, encoder]: std::ranges::enumerate_view(encoders))
 	{
-		double w = encoder.width * encoder.height;
+		double w = encoder.active ? encoder.width * encoder.height : 0;
 		if (i == 2)
 			w *= passthrough_bitrate_factor;
 		switch (encoder.codec)
@@ -80,6 +80,8 @@ void print_encoders(const std::array<wivrn::encoder_settings, 3> & encoders)
 	str << "Encoder configuration:";
 	for (auto & encoder: encoders)
 	{
+		if (not encoder.active)
+			continue;
 		str << "\n\t* " << encoder.encoder_name << " (" << magic_enum::enum_name(encoder.codec) << " " << encoder.bit_depth << "-bit)"
 		    << "\n\t  size: " << encoder.width << "x" << encoder.height
 		    << "\n\t  bitrate: " << int(encoder.bitrate / 100'000) / 10. << "Mbit/s";
@@ -294,6 +296,9 @@ static uint16_t align(uint16_t value, uint16_t alignment)
 std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, wivrn_session & session)
 {
 	configuration config;
+	if (config.stereo_layout != "separate-eyes" and config.stereo_layout != "packed-vertical")
+		throw std::runtime_error("Unsupported stereo-layout: " + config.stereo_layout);
+	const bool packed = config.stereo_layout == "packed-vertical";
 
 	std::array<wivrn::encoder_settings, 3> res;
 	const auto & info = session.get_info();
@@ -313,7 +318,7 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 	auto width = align(info.stream_eye_width, 64);
 	auto height = align(info.stream_eye_height, 64);
 	// Ensure we don't try to encode too large images (only for left/right, ignore alpha)
-	for (size_t i = 0; i < 2; ++i)
+	for (size_t i = 0; i < (packed ? 1 : 2); ++i)
 		check_video_size(res[i].encoder_name, res[i].codec, width, height);
 
 	for (auto [i, dst]: std::ranges::enumerate_view(res))
@@ -324,15 +329,33 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 			dst.height /= 2;
 	}
 
+	if (packed)
+	{
+		if (height > UINT16_MAX / 2)
+			throw std::runtime_error("Packed stereo height exceeds protocol limits");
+		res[0].height = height * 2;
+		res[0].packed_vertical = true;
+		res[1].active = false;
+		for (size_t i: {0u, 2u})
+			if (res[i].encoder_name != encoder_vulkan or
+			    (res[i].codec != video_codec::h265 and res[i].codec != video_codec::av1))
+				throw std::runtime_error("Packed stereo requires Vulkan HEVC or AV1 with 10-bit support");
+	}
+
 	auto bit_depth = config.bit_depth ? config.bit_depth : info.bit_depth;
 
 	if (bit_depth and bit_depth != 8 and bit_depth != 10)
 		throw std::runtime_error("invalid bit-depth setting. supported values: 8, 10");
 
 	const bool all_encoders_10bit = std::ranges::all_of(res, [&](const encoder_settings & encoder) {
+		if (not encoder.active)
+			return true;
 		auto it = std::ranges::find(info.supported_codecs, encoder.codec, &video_codec_capability::codec);
 		return it != info.supported_codecs.end() and it->supports_10bit;
 	});
+
+	if (packed and (bit_depth != 10 or not all_encoders_10bit))
+		throw std::runtime_error("Packed stereo requires explicit 10-bit support");
 
 	if (bit_depth == 10 and not all_encoders_10bit)
 	{
@@ -400,6 +423,8 @@ std::array<encoder_settings, 3> get_encoder_settings(wivrn::vk_bundle & bundle, 
 
 	if (bit_depth == 10 and not(check_format(vk::Format::eR16Unorm) and check_vaapi(*bit_depth)))
 	{
+		if (packed)
+			throw std::runtime_error("Packed stereo requires GPU 10-bit image support");
 		U_LOG_W("GPU does not have sufficient support for 10-bit images, reverting to 8");
 		bit_depth = 8;
 	}
