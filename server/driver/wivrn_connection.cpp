@@ -19,6 +19,7 @@
 
 #include "wivrn_connection.h"
 #include "configuration.h"
+#include "wivrn_multipath_endpoint.h"
 #include "protocol_version.h"
 #include "secrets.h"
 #include "smp.h"
@@ -30,6 +31,7 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cstdlib>
 #include <poll.h>
 #include <regex>
@@ -100,6 +102,7 @@ wivrn::wivrn_connection::wivrn_connection(std::stop_token stop_token, encryption
 void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<void()> tick)
 {
 	active = false;
+	multipath_configure();
 
 	sockaddr_in6 server_address;
 	socklen_t len = sizeof(server_address);
@@ -273,6 +276,11 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 			secrets s{server_key, headset_key, is_public_key_known ? "000000" : pin};
 			control.set_aes_key_and_ivs(s.control_key, s.control_iv_from_headset, s.control_iv_to_headset);
 			stream.set_aes_key_and_ivs(s.stream_key, s.stream_iv_header_from_headset, s.stream_iv_header_to_headset);
+			_stream_keys = stream_key_material{
+			        .key = s.stream_key,
+			        .receive_iv_header = s.stream_iv_header_from_headset,
+			        .send_iv_header = s.stream_iv_header_to_headset,
+			};
 			break;
 	}
 
@@ -305,6 +313,11 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 
 	control.send(to_headset::handshake{.stream_port = port});
 
+	// Secondary endpoint negotiation happens on the session-bound control
+	// socket before the session goes live, so a failure can never interrupt a
+	// running stream; it just leaves the session single-link.
+	multipath_negotiate(stop_token, tick, server_address);
+
 	info_packet = std::get<from_headset::headset_info_packet>(receive(10s).first);
 
 	active = true;
@@ -322,6 +335,13 @@ void wivrn::wivrn_connection::reset(std::stop_token stop, TCP && tcp, std::funct
 {
 	if (stream)
 		stream = decltype(stream)();
+	if (secondary)
+		secondary = decltype(secondary)(-1);
+	_multipath_active = false;
+	_stream_keys.reset();
+	_uplink_path_index.store(-1);
+	_templates.clear();
+	_multipath_nack_count = 0;
 
 	control = std::move(tcp);
 	init(stop, tick);
@@ -351,4 +371,585 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::poll_contro
 	}
 
 	return {};
+}
+
+namespace
+{
+constexpr std::chrono::milliseconds multipath_offer_wait{1000};
+constexpr std::chrono::milliseconds multipath_secondary_wait{2000};
+
+void multipath_log(std::string_view message)
+{
+	std::fprintf(stderr, "[multipath] %.*s\n", unsigned(message.size()), message.data());
+	fflush(stderr);
+}
+
+uint64_t shard_wire_bytes(const wivrn::to_headset::video_stream_data_shard & shard)
+{
+	// Variant index byte, the serialized shard, and the 8 byte IV the socket prepends.
+	return wivrn::serialized_size(shard) + 1 + sizeof(uint64_t);
+}
+} // namespace
+
+void wivrn::wivrn_connection::multipath_configure()
+{
+	_multipath_config = multipath::config::from_env();
+	if (_multipath_config->mode == multipath::mode::off)
+	{
+		multipath_log("disabled by configuration");
+		return;
+	}
+	_multipath_scheduler = std::make_unique<multipath::scheduler>(*_multipath_config);
+	_multipath_cache = std::make_unique<multipath::shard_cache>(*_multipath_config);
+	_multipath_scheduler->note_path_up(multipath::primary);
+}
+
+void wivrn::wivrn_connection::multipath_negotiate(std::stop_token stop_token,
+                                                  const std::function<void()> & tick,
+                                                  const sockaddr_in6 & server_address)
+{
+	if (not _multipath_config or _multipath_config->mode == multipath::mode::off)
+		return;
+	if (not stream)
+		return;
+
+	try
+	{
+		multipath::endpoint offer{};
+		const auto offer_deadline = std::chrono::steady_clock::now() + multipath_offer_wait;
+		while (std::chrono::steady_clock::now() < offer_deadline)
+		{
+			if (stop_token.stop_requested())
+				return;
+			tick();
+
+			pollfd pfd{control.get_fd(), POLLIN, 0};
+			int r = ::poll(&pfd, 1, 100);
+			if (r < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				return;
+			}
+			if (not (pfd.revents & POLLIN))
+				continue;
+
+			auto packets = control.receive_pending();
+			if (not packets)
+				continue;
+			if (auto * offered = std::get_if<from_headset::multipath_offer>(&*packets))
+			{
+				offer.interface_name = offered->interface_name;
+				offer.address = offered->local_address;
+				offer.prefix_length = offered->prefix_length;
+				offer.ipv4 = offer.address.find(':') == std::string::npos;
+				break;
+			}
+			// Any other packet is the normal handshake traffic; the caller's
+			// receive loop will not see it again, so stop negotiating instead
+			// of guessing.
+			multipath_log("unexpected control packet before the offer; staying single-link");
+			return;
+		}
+
+		if (offer.address.empty())
+		{
+			multipath_log("no secondary endpoint offered; single link retained");
+			return;
+		}
+
+		const std::string primary_local = multipath::address_to_text(server_address);
+		const auto server_endpoints = multipath::enumerate_endpoints();
+		const auto selected = multipath::select_secondary_server_endpoint(server_endpoints, offer, primary_local);
+		if (not selected)
+		{
+			control.send(to_headset::multipath_reject{.reason = "no server address on the offered link"});
+			multipath_log("offer " + offer.interface_name + " " + offer.address + " has no matching server address");
+			return;
+		}
+
+		secondary = decltype(secondary)();
+		sockaddr_in6 wildcard{};
+		wildcard.sin6_family = AF_INET6;
+		wildcard.sin6_addr = in6addr_any;
+		secondary.bind(wildcard);
+		secondary.set_nonblocking(true);
+		secondary.set_send_buffer_size(1024 * 1024 * 5);
+		if (_stream_keys)
+			secondary.set_aes_key_and_ivs(_stream_keys->key,
+			                              _stream_keys->receive_iv_header,
+			                              _stream_keys->send_iv_header);
+
+		const uint16_t port = secondary.local_port();
+		control.send(to_headset::multipath_accept{
+		        .server_address = selected->address,
+		        .port = port,
+		        .mode = static_cast<uint8_t>(_multipath_config->mode),
+		});
+
+		const auto peer = multipath::parse_address(offer.address);
+		if (not peer)
+		{
+			secondary = decltype(secondary)(-1);
+			control.send(to_headset::multipath_reject{.reason = "unparsable offer address"});
+			return;
+		}
+
+		// The headset must introduce itself on the secondary socket, from the
+		// address it offered. The port is whatever it bound, so it is taken from
+		// the datagram itself.
+		sockaddr_in6 peer_address{};
+		bool confirmed = false;
+		const auto wait_deadline = std::chrono::steady_clock::now() + multipath_secondary_wait;
+		while (std::chrono::steady_clock::now() < wait_deadline)
+		{
+			if (stop_token.stop_requested())
+				break;
+			tick();
+
+			pollfd pfd{secondary.get_fd(), POLLIN, 0};
+			int r = ::poll(&pfd, 1, 100);
+			if (r < 0)
+			{
+				if (errno == EINTR)
+					continue;
+				break;
+			}
+			if (not (pfd.revents & POLLIN))
+				continue;
+
+			try
+			{
+				auto [raw, addr] = secondary.receive_from_raw();
+				if (memcmp(&addr.sin6_addr, &peer->sin6_addr, sizeof(addr.sin6_addr)) != 0)
+					continue; // not our session's secondary path
+				if (not std::holds_alternative<from_headset::handshake>(raw.deserialize<from_headset::packets>()))
+					continue;
+				peer_address = addr;
+				confirmed = true;
+			}
+			catch (const std::exception &)
+			{
+				continue; // stray or undecryptable datagram
+			}
+			if (confirmed)
+				break;
+		}
+
+		if (not confirmed)
+		{
+			secondary = decltype(secondary)(-1);
+			control.send(to_headset::multipath_reject{.reason = "no handshake on the secondary socket"});
+			multipath_log("secondary path timed out; single link retained");
+			return;
+		}
+
+		secondary.connect(peer_address);
+		secondary.send(to_headset::handshake{.stream_port = static_cast<int>(secondary.local_port())});
+
+		_multipath_scheduler->note_path_up(multipath::secondary, _multipath_config->initial_capacity_bps);
+		_uplink_path_index.store(static_cast<int8_t>(multipath::primary));
+		_multipath_active = true;
+		_multipath_batches = 0;
+		_multipath_duplicated_bytes = 0;
+		_multipath_retransmitted_bytes = 0;
+
+		multipath_log("secondary up: server " + selected->interface_name + " " + selected->address + ":"
+		              + std::to_string(port) + " <-> headset " + offer.interface_name + " " + offer.address + ":"
+		              + std::to_string(ntohs(peer_address.sin6_port)) + " mode="
+		              + std::string(multipath::mode_name(_multipath_config->mode)));
+	}
+	catch (const std::exception & e)
+	{
+		if (secondary)
+			secondary = decltype(secondary)(-1);
+		_multipath_active = false;
+		multipath_log(std::string("negotiation failed: ") + e.what() + "; single link retained");
+	}
+}
+
+void wivrn::wivrn_connection::multipath_disable(const char * reason)
+{
+	if (secondary)
+		secondary = decltype(secondary)(-1);
+	_uplink_path_index.store(-1);
+	_multipath_active = false;
+	if (_multipath_scheduler)
+		_multipath_scheduler->note_path_down(multipath::secondary);
+	multipath_log(std::string("secondary path down: ") + reason + " "
+	              + (_multipath_scheduler ? _multipath_scheduler->state_line() : std::string()));
+}
+
+void wivrn::wivrn_connection::handle_multipath_feedback(const from_headset::multipath_feedback & packet)
+{
+	std::lock_guard lock(_video_send_mutex);
+	if (not _multipath_scheduler or not _multipath_cache)
+		return;
+
+	multipath::feedback fb;
+	fb.seq = packet.seq;
+	fb.paths = packet.paths;
+	fb.nack_count = packet.nack_count;
+	for (uint8_t i = 0; i < packet.nack_count && i < fb.nacks.size(); ++i)
+		fb.nacks[i] = packet.nacks[i];
+
+	const auto now = std::chrono::steady_clock::now();
+	_multipath_scheduler->note_feedback(fb, now);
+
+	// The receiver's current frame tells which frames can no longer contribute
+	// to a decode, releasing the shard cache and its templates.
+	uint64_t latest = 0;
+	bool have_latest = false;
+	for (const auto & path: packet.paths)
+		if (path.has_last_frame)
+		{
+			have_latest = true;
+			latest = std::max(latest, path.last_frame_idx);
+		}
+	if (have_latest)
+	{
+		_multipath_cache->note_frame_retired(latest);
+		while (_templates.size() > _multipath_config->shard_cache_frames * 3)
+			_templates.pop_front();
+	}
+
+	_multipath_nack_count = 0;
+	for (uint8_t i = 0; i < packet.nack_count && i < _multipath_nacks.size(); ++i)
+		_multipath_nacks[_multipath_nack_count++] = packet.nacks[i];
+
+	if (auto up = _multipath_scheduler->uplink_path(); up)
+		_uplink_path_index.store(static_cast<int8_t>(*up));
+	else
+		_uplink_path_index.store(-1);
+}
+
+std::optional<wivrn::multipath::path_index> wivrn::wivrn_connection::uplink_path() const
+{
+	if (not _multipath_active)
+		return {};
+	const auto index = _uplink_path_index.load();
+	if (index < 0)
+		return {};
+	return static_cast<multipath::path_index>(index);
+}
+
+std::string wivrn::wivrn_connection::multipath_state() const
+{
+	if (not _multipath_scheduler)
+		return std::string("mode=") + std::string(multipath::mode_name(multipath::mode::off));
+	return _multipath_scheduler->state_line();
+}
+
+const wivrn::wivrn_connection::shard_template * wivrn::wivrn_connection::find_template(wivrn::multipath::shard_key key) const
+{
+	for (const auto & t: _templates)
+		if (t.key == key)
+			return &t;
+	return nullptr;
+}
+
+void wivrn::wivrn_connection::remember_template(const to_headset::video_stream_data_shard & shard)
+{
+	if (not shard.view_info and not shard.timing_info)
+		return;
+
+	multipath::shard_key key{shard.stream_item_idx, shard.frame_idx, shard.shard_idx};
+	for (auto & t: _templates)
+		if (t.key == key)
+		{
+			t.view_info = shard.view_info;
+			t.timing_info = shard.timing_info;
+			return;
+		}
+
+	_templates.push_back(shard_template{key, shard.view_info, shard.timing_info});
+	while (_templates.size() > _multipath_config->shard_cache_frames * 3)
+		_templates.pop_front();
+}
+
+wivrn::to_headset::video_stream_data_shard wivrn::wivrn_connection::shard_from_cache(const wivrn::multipath::shard_cache::entry & entry) const
+{
+	to_headset::video_stream_data_shard shard;
+	shard.stream_item_idx = entry.key.stream_idx;
+	shard.frame_idx = entry.key.frame_idx;
+	shard.shard_idx = entry.key.shard_idx;
+	if (const auto * t = find_template(entry.key); t)
+	{
+		shard.view_info = t->view_info;
+		shard.timing_info = t->timing_info;
+	}
+	auto & payload = const_cast<std::vector<uint8_t> &>(entry.payload);
+	shard.payload = {payload.data(), payload.size()};
+	return shard;
+}
+
+size_t wivrn::wivrn_connection::submit_cached(wivrn::multipath::path_index path,
+                                             std::span<wivrn::multipath::shard_cache::entry *> entries,
+                                             bool blocking,
+                                             udp_batch_result * ledger,
+                                             std::chrono::steady_clock::time_point now)
+{
+	if (entries.empty() or not _multipath_scheduler)
+		return 0;
+
+	auto socket = path == multipath::primary ? static_cast<UDP *>(&stream) : static_cast<UDP *>(&secondary);
+	if (not socket)
+		return 0;
+
+	// deque: the serialized spans must stay valid across the submit, and
+	// push_back must not move the elements.
+	std::deque<to_headset::video_stream_data_shard> views;
+	std::vector<serialization_packet> packets;
+	packets.reserve(entries.size());
+	for (auto * entry: entries)
+	{
+		views.push_back(shard_from_cache(*entry));
+		packets.emplace_back();
+		decltype(stream)::serialize(packets.back(), views.back());
+	}
+
+	auto sub = socket->send_many_counted(std::span(packets), blocking ? 0 : MSG_DONTWAIT);
+	_multipath_scheduler->note_submitted(path, sub.bytes, now);
+
+	size_t accepted = 0;
+	for (size_t i = 0; i < sub.submitted && i < entries.size(); ++i)
+	{
+		_multipath_cache->mark_accepted(entries[i]->key);
+		++accepted;
+	}
+
+	if (sub.error == EAGAIN or sub.error == ENOBUFS)
+		_multipath_scheduler->note_stall(path, now);
+
+	if (ledger)
+	{
+		ledger->submitted += sub.submitted;
+		ledger->bytes += sub.bytes;
+		ledger->calls += sub.calls;
+		ledger->partials += sub.partials;
+		if (sub.error and not ledger->error)
+			ledger->error = sub.error;
+	}
+
+	if (accepted < entries.size() and sub.error and sub.error != EAGAIN and sub.error != ENOBUFS)
+		throw std::system_error{sub.error, std::generic_category()};
+
+	return accepted;
+}
+
+void wivrn::wivrn_connection::multipath_flush_pending(udp_batch_result & result,
+                                                     std::chrono::steady_clock::time_point now,
+                                                     bool allow_blocking)
+{
+	if (not _multipath_cache)
+		return;
+
+	auto pending = _multipath_cache->pending_mutable();
+	if (pending.empty())
+	{
+		_multipath_pending_strikes = 0;
+		return;
+	}
+
+	const auto path = _multipath_scheduler->best_path();
+	// Repeated refusals fall back to the pre-multipath blocking submit, so a
+	// stalled path cannot leave data stranded indefinitely.
+	const bool blocking = allow_blocking and _multipath_pending_strikes >= 4;
+	const auto accepted = submit_cached(path, pending, blocking, &result, now);
+	if (accepted == 0)
+		++_multipath_pending_strikes;
+	else
+		_multipath_pending_strikes = 0;
+}
+
+void wivrn::wivrn_connection::multipath_flush_retransmissions(udp_batch_result & /*result*/, std::chrono::steady_clock::time_point now)
+{
+	if (not _multipath_config or not _multipath_config->retransmit_enabled or _multipath_nack_count == 0)
+		return;
+
+	for (uint8_t i = 0; i < _multipath_nack_count && i < _multipath_nacks.size(); ++i)
+	{
+		const auto & nack = _multipath_nacks[i];
+		if (auto deadline = _multipath_scheduler->frame_deadline(nack.stream_idx, nack.frame_idx); deadline and now > *deadline)
+			continue; // the decoder has moved on; a late copy is only congestion
+
+		auto candidates = _multipath_cache->missing_mutable(nack, _multipath_config->duplication_budget_bytes);
+		if (candidates.empty())
+			continue;
+
+		uint64_t bytes = 0;
+		for (const auto * entry: candidates)
+			bytes += entry->payload.size() + 1 + sizeof(uint64_t);
+		if (not _multipath_scheduler->retransmit_allowed(bytes, now))
+			continue;
+
+		const auto path = _multipath_scheduler->best_path();
+		udp_batch_result ignored;
+		try
+		{
+			submit_cached(path, candidates, false, &ignored, now);
+		}
+		catch (...)
+		{
+			// A retransmission must never fail the session: the shard is still
+			// in the cache and the original loss accounting stands.
+		}
+		// Deliberately outside the R2 per-frame ledger: these are extra copies,
+		// not additional shards of the frame.
+		_multipath_retransmitted_bytes += ignored.bytes;
+	}
+
+	_multipath_nack_count = 0;
+}
+
+void wivrn::wivrn_connection::send_video_batch_multipath(std::span<to_headset::video_stream_data_shard> shards,
+                                                         udp_batch_result & result,
+                                                         std::chrono::steady_clock::time_point now)
+{
+	if (not _multipath_scheduler or not _multipath_cache or not _multipath_config)
+		return;
+
+	auto & sched = *_multipath_scheduler;
+	const auto & cfg = *_multipath_config;
+
+	multipath_flush_pending(result, now, true);
+	multipath_flush_retransmissions(result, now);
+
+	std::vector<multipath::scheduler::shard_info> infos;
+	infos.reserve(shards.size());
+	for (const auto & shard: shards)
+	{
+		infos.push_back(multipath::scheduler::shard_info{
+		        .stream_idx = shard.stream_item_idx,
+		        .frame_idx = shard.frame_idx,
+		        .shard_idx = shard.shard_idx,
+		        .first = shard.shard_idx == 0,
+		        .last = static_cast<bool>(shard.timing_info),
+		        .wire_bytes = shard_wire_bytes(shard),
+		});
+		remember_template(shard);
+	}
+
+	for (const auto & info: infos)
+		if (info.first)
+			sched.note_frame_deadline(info.stream_idx, info.frame_idx, now + std::chrono::microseconds(cfg.target_deadline_us));
+
+	// The encoder owns the payload storage and may recycle it as soon as this
+	// call returns, so anything that could have to be sent again is copied.
+	for (size_t i = 0; i < shards.size(); ++i)
+	{
+		const multipath::shard_key key{shards[i].stream_item_idx, shards[i].frame_idx, shards[i].shard_idx};
+		if (_multipath_cache->find(key))
+			continue;
+		std::span<const uint8_t> payload{shards[i].payload.data(), shards[i].payload.size()};
+		if (not _multipath_cache->store(key, payload, false))
+		{
+			multipath_flush_pending(result, now, true);
+			_multipath_cache->store(key, payload, false);
+		}
+	}
+
+	auto plan = sched.schedule(infos, now);
+
+	std::array<std::vector<bool>, multipath::path_count> on_path;
+	for (size_t p = 0; p < multipath::path_count; ++p)
+	{
+		on_path[p].assign(shards.size(), false);
+		for (auto idx: plan.shards[p])
+			on_path[p][idx] = true;
+	}
+
+	// Duplicated shards need storage of their own: the socket encrypts in place,
+	// so one buffer cannot become two different datagrams.
+	size_t arena_bytes = 0;
+	for (auto idx: plan.shards[multipath::secondary])
+		if (on_path[multipath::primary][idx])
+			arena_bytes += shards[idx].payload.size();
+
+	std::vector<uint8_t> arena;
+	arena.reserve(arena_bytes);
+	std::deque<to_headset::video_stream_data_shard> copies;
+
+	std::array<std::vector<serialization_packet>, multipath::path_count> packets;
+	std::array<std::vector<multipath::shard_key>, multipath::path_count> keys;
+	std::array<std::vector<uint16_t>, multipath::path_count> order;
+	for (size_t p = 0; p < multipath::path_count; ++p)
+	{
+		packets[p].reserve(plan.shards[p].size());
+		keys[p].reserve(plan.shards[p].size());
+		order[p].reserve(plan.shards[p].size());
+		for (auto idx: plan.shards[p])
+		{
+			const auto * shard = &shards[idx];
+			if (p == multipath::secondary and on_path[multipath::primary][idx])
+			{
+				copies.push_back(*shard);
+				auto & copy = copies.back();
+				const auto offset = arena.size();
+				arena.insert(arena.end(), shard->payload.begin(), shard->payload.end());
+				copy.payload = {arena.data() + offset, arena.data() + arena.size()};
+				shard = &copy;
+			}
+			keys[p].push_back(multipath::shard_key{shard->stream_item_idx, shard->frame_idx, shard->shard_idx});
+			order[p].push_back(idx);
+			packets[p].emplace_back();
+			decltype(stream)::serialize(packets[p].back(), *shard);
+		}
+	}
+
+	std::vector<bool> counted(shards.size(), false);
+	for (size_t p = 0; p < multipath::path_count; ++p)
+	{
+		if (packets[p].empty())
+			continue;
+		if (p == multipath::secondary and not secondary)
+			continue; // stays pending in the cache and goes out on the primary
+
+		auto socket = p == multipath::primary ? static_cast<UDP *>(&stream) : static_cast<UDP *>(&secondary);
+		auto sub = socket->send_many_counted(std::span(packets[p]), MSG_DONTWAIT);
+		sched.note_submitted(multipath::path_index(p), sub.bytes, now);
+
+		for (size_t i = 0; i < sub.submitted and i < order[p].size(); ++i)
+		{
+			_multipath_cache->mark_accepted(keys[p][i]);
+			// The R2 ledger counts each shard of the frame once, whatever number
+			// of paths carried it.
+			if (not counted[order[p][i]])
+			{
+				counted[order[p][i]] = true;
+				result.submitted += 1;
+				result.bytes += i < sub.message_bytes.size() ? sub.message_bytes[i] : 0;
+			}
+		}
+
+		if (sub.submitted)
+			sched.note_frame_submitted(shards.front().frame_idx, multipath::path_index(p), now);
+
+		if (sub.error == EAGAIN or sub.error == ENOBUFS)
+		{
+			// Kernel refused the tail: those shards stay marked pending and the
+			// next batch flushes them on whichever path is healthier now.
+			sched.note_stall(multipath::path_index(p), now);
+		}
+		else if (sub.error)
+		{
+			if (p == multipath::primary)
+				throw std::system_error{sub.error, std::generic_category()};
+			multipath_disable("secondary submission error");
+		}
+
+		result.calls += sub.calls;
+		result.partials += sub.partials;
+	}
+
+	for (size_t i = 0; i < shards.size(); ++i)
+		if (on_path[multipath::primary][i] and on_path[multipath::secondary][i])
+			_multipath_duplicated_bytes += infos[i].wire_bytes;
+
+	if (++_multipath_batches % 128 == 0)
+		multipath_log(sched.state_line() + " duplicated_bytes=" + std::to_string(_multipath_duplicated_bytes)
+		              + " retransmitted_bytes=" + std::to_string(_multipath_retransmitted_bytes)
+		              + " cache_bytes=" + std::to_string(_multipath_cache->bytes())
+		              + " cache_entries=" + std::to_string(_multipath_cache->entries())
+		              + " pending_bytes=" + std::to_string(_multipath_cache->pending_bytes()));
 }

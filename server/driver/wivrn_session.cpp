@@ -819,6 +819,11 @@ void wivrn_session::operator()(from_headset::feedback && feedback)
 		trace::instant_feedback("display", o.from_headset(feedback.displayed), feedback.frame_index, feedback.stream_index);
 }
 
+void wivrn_session::operator()(from_headset::multipath_feedback && packet)
+{
+	connection->handle_multipath_feedback(packet);
+}
+
 void wivrn_session::operator()(from_headset::battery && battery)
 {
 	hmd.update_battery(battery);

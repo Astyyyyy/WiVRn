@@ -118,7 +118,9 @@ public:
 	std::pair<wivrn::deserialization_packet, sockaddr_in6> receive_from_raw();
 	size_t send_raw(serialization_packet && packet);
 	size_t send_many_raw(std::span<serialization_packet> packets);
-	udp_batch_result send_many_counted(std::span<serialization_packet> packets);
+	// flags may be MSG_DONTWAIT for nonblocking multipath sends; the default
+	// keeps the pre-multipath blocking behaviour of the single-link path.
+	udp_batch_result send_many_counted(std::span<serialization_packet> packets, int flags = 0);
 
 	void connect(sockaddr_in6 address);
 	void connect(sockaddr_in address);
@@ -128,6 +130,8 @@ public:
 	void set_receive_buffer_size(int size);
 	void set_send_buffer_size(int size);
 	void set_tos(int type_of_service);
+	void set_nonblocking(bool enable);
+	uint16_t local_port() const;
 
 	void set_aes_key_and_ivs(std::span<std::uint8_t, 16> key, std::span<std::uint8_t, 8> recv_iv_header, std::span<std::uint8_t, 8> send_iv_header);
 };

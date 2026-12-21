@@ -136,6 +136,25 @@ void wivrn::UDP::set_send_buffer_size(int size)
 	setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
 }
 
+void wivrn::UDP::set_nonblocking(bool enable)
+{
+	int flags = fcntl(fd, F_GETFL, 0);
+	if (flags < 0)
+		throw std::system_error{errno, std::generic_category()};
+	int wanted = enable ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK);
+	if (fcntl(fd, F_SETFL, wanted) < 0)
+		throw std::system_error{errno, std::generic_category()};
+}
+
+uint16_t wivrn::UDP::local_port() const
+{
+	sockaddr_in6 address{};
+	socklen_t len = sizeof(address);
+	if (getsockname(fd, (sockaddr *)&address, &len) < 0)
+		throw std::system_error{errno, std::generic_category()};
+	return ntohs(address.sin6_port);
+}
+
 void wivrn::UDP::set_tos(int tos)
 {
 	int err = setsockopt(fd, IPPROTO_IP, IP_TOS, &tos, sizeof(tos));
@@ -390,7 +409,7 @@ size_t wivrn::UDP::send_many_raw(std::span<serialization_packet> packets)
 	return result.bytes;
 }
 
-wivrn::udp_batch_result wivrn::UDP::send_many_counted(std::span<serialization_packet> packets)
+wivrn::udp_batch_result wivrn::UDP::send_many_counted(std::span<serialization_packet> packets, int flags)
 {
 	thread_local std::vector<iovec> iovecs;
 	thread_local std::vector<mmsghdr> mmsgs;
@@ -440,8 +459,8 @@ wivrn::udp_batch_result wivrn::UDP::send_many_counted(std::span<serialization_pa
 		j += mmsgs[i].msg_hdr.msg_iovlen;
 	}
 
-	auto result = submit_udp_batch(mmsgs, [this](mmsghdr * first, unsigned count) {
-		return ::sendmmsg(fd, first, count, 0);
+	auto result = submit_udp_batch(mmsgs, [this, flags](mmsghdr * first, unsigned count) {
+		return ::sendmmsg(fd, first, count, flags);
 	});
 	packet_audit::batch(fd, mmsgs.data(), result.submitted);
 	return result;

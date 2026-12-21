@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <span>
+#include <vector>
 #include <sys/socket.h>
 
 namespace wivrn
@@ -15,6 +17,9 @@ struct udp_batch_result
     size_t calls = 0;
     size_t partials = 0;
     int error = 0;
+    // Per-datagram wire bytes (IV included) for the accepted prefix, in submit
+    // order. Multipath needs per-shard accounting; single-link callers ignore it.
+    std::vector<uint32_t> message_bytes;
 };
 
 // The messages (including any encrypted payloads and IVs) must remain alive
@@ -45,7 +50,10 @@ udp_batch_result submit_udp_batch(std::span<mmsghdr> messages, Send send)
         if (static_cast<size_t>(n) < count)
             ++result.partials;
         for (int i = 0; i < n; ++i)
+        {
             result.bytes += first[i].msg_len;
+            result.message_bytes.push_back(first[i].msg_len);
+        }
         result.submitted += n;
     }
     return result;

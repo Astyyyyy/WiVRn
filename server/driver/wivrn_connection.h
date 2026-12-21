@@ -20,10 +20,18 @@
 #pragma once
 
 #include "wivrn_ipc.h"
+#include "wivrn_multipath.h"
 #include "wivrn_packets.h"
+#include "wivrn_shard_cache.h"
 #include "wivrn_sockets.h"
 
+#include <array>
 #include <atomic>
+#include <chrono>
+#include <deque>
+#include <functional>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <poll.h>
 #include <stdexcept>
@@ -51,6 +59,58 @@ public:
 private:
 	typed_socket<TCP, from_headset::packets, to_headset::packets> control;
 	typed_socket<UDP, from_headset::packets, to_headset::packets> stream;
+	// Secondary path (USB next to Wi-Fi, or the reverse). -1 when multipath is
+	// not active, which is also the state after a failed negotiation.
+	typed_socket<UDP, from_headset::packets, to_headset::packets> secondary{-1};
+
+	// The stream AES material is needed again to bring the secondary socket up.
+	struct stream_key_material
+	{
+		std::array<uint8_t, 16> key;
+		std::array<uint8_t, 8> receive_iv_header;
+		std::array<uint8_t, 8> send_iv_header;
+	};
+	std::optional<stream_key_material> _stream_keys;
+
+	std::optional<multipath::config> _multipath_config;
+	std::unique_ptr<multipath::scheduler> _multipath_scheduler;
+	std::unique_ptr<multipath::shard_cache> _multipath_cache;
+	// Held while planning and submitting so the encoder threads for the two
+	// eyes and the alpha stream cannot interleave a batch across paths.
+	std::mutex _video_send_mutex;
+	std::array<multipath::nack, 2> _multipath_nacks{};
+	uint8_t _multipath_nack_count = 0;
+	bool _multipath_active = false;
+	// Published for the lock-free senders of non-video stream packets: -1 none,
+	// 0 primary, 1 secondary. Updated where the scheduler state is updated.
+	std::atomic<int8_t> _uplink_path_index{-1};
+
+	// Shard 0 carries view information and the last shard carries frame timing.
+	// Both are needed when a shard is sent again later, by which time the
+	// encoder's copy of the shard is gone; only these two kinds are remembered.
+	struct shard_template
+	{
+		multipath::shard_key key;
+		std::optional<to_headset::video_stream_data_shard::view_info_t> view_info;
+		std::optional<to_headset::video_stream_data_shard::timing_info_t> timing_info;
+	};
+	std::deque<shard_template> _templates;
+
+	uint64_t _multipath_batches = 0;
+	uint64_t _multipath_duplicated_bytes = 0;
+	uint64_t _multipath_retransmitted_bytes = 0;
+	uint32_t _multipath_pending_strikes = 0;
+
+	const shard_template * find_template(multipath::shard_key key) const;
+	void remember_template(const to_headset::video_stream_data_shard & shard);
+	to_headset::video_stream_data_shard shard_from_cache(const multipath::shard_cache::entry & entry) const;
+	// Serialize cached shards and submit them on one path. Returns the number of
+	// shards the kernel accepted and their wire bytes.
+	size_t submit_cached(multipath::path_index path,
+	                     std::span<multipath::shard_cache::entry *> entries,
+	                     bool blocking,
+	                     udp_batch_result * ledger,
+	                     std::chrono::steady_clock::time_point now);
 	std::atomic<bool> active = false;
 	std::string pin;
 	encryption_state state;
@@ -58,6 +118,15 @@ private:
 	from_headset::headset_info_packet info_packet;
 
 	void init(std::stop_token stop_token, std::function<void()> tick = []() {});
+
+	// Secondary endpoint negotiation on the session-bound control socket, plus
+	// the nonblocking per-path submission machinery used by send_video_batch.
+	void multipath_configure();
+	void multipath_negotiate(std::stop_token stop_token, const std::function<void()> & tick, const sockaddr_in6 & server_address);
+	void send_video_batch_multipath(std::span<to_headset::video_stream_data_shard> shards, udp_batch_result & result, std::chrono::steady_clock::time_point now);
+	void multipath_flush_pending(udp_batch_result & result, std::chrono::steady_clock::time_point now, bool allow_blocking);
+	void multipath_flush_retransmissions(udp_batch_result & result, std::chrono::steady_clock::time_point now);
+	void multipath_disable(const char * reason);
 
 public:
 	wivrn_connection(std::stop_token stop_token, encryption_state state, std::string pin, TCP && tcp);
@@ -68,6 +137,20 @@ public:
 	{
 		return stream;
 	}
+
+	// Multipath is only ever an addition: single-link operation is preserved
+	// when it is disabled, unavailable or failed to negotiate.
+	bool multipath_active() const
+	{
+		return _multipath_active;
+	}
+
+	std::string multipath_state() const;
+
+	void handle_multipath_feedback(const from_headset::multipath_feedback & packet);
+
+	// Path chosen for the server's non-video stream packets, when steering is on.
+	std::optional<multipath::path_index> uplink_path() const;
 
 	bool is_active()
 	{
@@ -98,7 +181,10 @@ public:
 		{
 			if (active)
 			{
-				if (stream)
+				auto path = uplink_path();
+				if (path && *path == multipath::secondary && secondary)
+					secondary.send(std::forward<T>(packet));
+				else if (stream)
 					stream.send(std::forward<T>(packet));
 				else
 					control.send(std::forward<T>(packet));
@@ -120,6 +206,13 @@ public:
 				return;
 			if (not stream)
 				throw std::runtime_error("UDP video stream unavailable");
+			if (_multipath_active)
+			{
+				std::lock_guard lock(_video_send_mutex);
+				send_video_batch_multipath(shards, result, std::chrono::steady_clock::now());
+				return;
+			}
+			// Single link: exactly the pre-multipath submission below.
 			// Serialized spans can refer to shard metadata as well as payload.
 			// Both arrays stay valid until the final sendmmsg completes.
 			thread_local std::vector<serialization_packet> packets;

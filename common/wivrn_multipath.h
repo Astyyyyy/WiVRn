@@ -704,6 +704,25 @@ class scheduler
         return true;
     }
 
+    // Path with the lowest projected arrival for a single extra datagram.
+    path_index best_path() const
+    {
+        path_index best = primary;
+        uint64_t best_arrival = std::numeric_limits<uint64_t>::max();
+        for (size_t i = 0; i < path_count; ++i)
+        {
+            if (not _paths[i].usable)
+                continue;
+            const uint64_t arrival = projected_arrival_us(path_index(i), 0);
+            if (arrival < best_arrival)
+            {
+                best_arrival = arrival;
+                best = path_index(i);
+            }
+        }
+        return best;
+    }
+
     std::string state_line() const
     {
         std::ostringstream out;
@@ -762,24 +781,6 @@ class scheduler
             if (_paths[i].usable)
                 ++count;
         return count;
-    }
-
-    path_index best_path() const
-    {
-        path_index best = primary;
-        uint64_t best_arrival = std::numeric_limits<uint64_t>::max();
-        for (size_t i = 0; i < path_count; ++i)
-        {
-            if (not _paths[i].usable)
-                continue;
-            const uint64_t arrival = projected_arrival_us(path_index(i), 0);
-            if (arrival < best_arrival)
-            {
-                best_arrival = arrival;
-                best = path_index(i);
-            }
-        }
-        return best;
     }
 
     uint64_t offered_rate_bps(time_point now) const
@@ -888,6 +889,123 @@ class delivery_tracker
   private:
     std::array<path_counters, path_count> _counters{};
     std::array<nack, path_count> _gaps{};
+};
+
+// Which socket the packet currently being deserialized arrived on. The client
+// receives on both paths on one thread, so a scope guard is enough to attribute
+// shard delivery, duplication and reordering to a path.
+inline thread_local path_index current_receive_path = primary;
+
+struct path_scope
+{
+    explicit path_scope(path_index p) :
+            previous(current_receive_path)
+    {
+        current_receive_path = p;
+    }
+    ~path_scope()
+    {
+        current_receive_path = previous;
+    }
+
+    path_index previous;
+};
+
+// Receiver-side preference for its own uplink (tracking and friends). The
+// receiver cannot measure one-way delay without an echo, so it uses what it can
+// observe: how much of the stream each path is actually delivering, and whether
+// a path has gone quiet. A path that carries nothing is not usable; the
+// preferred path must stay clearly better for several samples before the uplink
+// moves, and never moves while the current path is still delivering.
+class receiver_selector
+{
+  public:
+    struct config
+    {
+        uint64_t sample_interval_us = 50'000;
+        // No arrival on a path for this long, while the other path is delivering,
+        // means it is not carrying the stream.
+        uint64_t quiet_us = 150'000;
+        // The candidate must deliver this multiple of the current path's rate.
+        double switch_ratio = 1.3;
+        uint32_t confirm_samples = 2;
+    };
+
+    receiver_selector() = default;
+    explicit receiver_selector(config cfg) :
+            _cfg(cfg)
+    {
+    }
+
+    void note_arrival(path_index p, uint64_t bytes, time_point now)
+    {
+        _bytes[p] += bytes;
+        _last_arrival[p] = now;
+    }
+
+    // Called periodically (the feedback cadence is a natural fit).
+    void note_sample(time_point now)
+    {
+        for (size_t p = 0; p < path_count; ++p)
+        {
+            const auto elapsed = uint64_t(std::max<int64_t>(1, (now - _sample_at[p]) / std::chrono::microseconds(1)));
+            const uint64_t delta = _bytes[p] - _sample_bytes[p];
+            const uint64_t rate = delta * 8'000'000ull / elapsed;
+            _sample_bytes[p] = _bytes[p];
+            _sample_at[p] = now;
+            if (_rate_bps[p] == 0)
+                _rate_bps[p] = rate;
+            else
+                _rate_bps[p] = uint64_t(double(_rate_bps[p]) * 0.7 + double(rate) * 0.3);
+
+            const bool quiet = (now - _last_arrival[p]) >= std::chrono::microseconds(_cfg.quiet_us);
+            if (quiet && _rate_bps[p] != 0)
+                _rate_bps[p] = uint64_t(double(_rate_bps[p]) * 0.5);
+        }
+
+        const path_index current = _selected;
+        const auto other = path_index(size_t(current) == 0 ? 1 : 0);
+        if (_rate_bps[current] == 0)
+        {
+            // Nothing is arriving on the current path at all: take the other one
+            // as soon as it delivers anything.
+            if (_rate_bps[other] != 0)
+                _selected = other;
+            _streak = 0;
+            return;
+        }
+
+        if (_rate_bps[other] > uint64_t(double(_rate_bps[current]) * _cfg.switch_ratio))
+        {
+            if (++_streak >= _cfg.confirm_samples)
+            {
+                _selected = other;
+                _streak = 0;
+            }
+        }
+        else
+            _streak = 0;
+    }
+
+    path_index selected() const
+    {
+        return _selected;
+    }
+
+    uint64_t rate_bps(path_index p) const
+    {
+        return _rate_bps[p];
+    }
+
+  private:
+    config _cfg;
+    std::array<uint64_t, path_count> _bytes{};
+    std::array<uint64_t, path_count> _sample_bytes{};
+    std::array<uint64_t, path_count> _rate_bps{};
+    std::array<time_point, path_count> _sample_at{clock::now(), clock::now()};
+    std::array<time_point, path_count> _last_arrival{clock::now(), clock::now()};
+    uint32_t _streak = 0;
+    path_index _selected = primary;
 };
 
 } // namespace wivrn::multipath

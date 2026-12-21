@@ -95,6 +95,59 @@ class shard_cache
             }
     }
 
+    entry * find(shard_key key)
+    {
+        for (auto & e: _entries)
+            if (e.key == key)
+                return &e;
+        return nullptr;
+    }
+
+    std::vector<entry *> pending_mutable(size_t max_bytes = 0)
+    {
+        std::vector<entry *> out;
+        size_t total = 0;
+        for (auto & e: _entries)
+        {
+            if (e.accepted || e.payload.empty())
+                continue;
+            if (max_bytes && total + e.payload.size() > max_bytes && !out.empty())
+                break;
+            out.push_back(&e);
+            total += e.payload.size();
+        }
+        return out;
+    }
+
+    std::vector<entry *> missing_mutable(const nack & n, size_t max_bytes = 0)
+    {
+        std::vector<entry *> out;
+        size_t total = 0;
+        for (size_t bit = 0; bit < n.described && bit < 64; ++bit)
+        {
+            if ((n.bitmap >> bit & 1u) == 0)
+                continue;
+            const shard_key key{n.stream_idx, n.frame_idx, uint16_t(n.first_missing + bit)};
+            auto * e = find(key);
+            if (!e || !e->accepted)
+                continue;
+            if (max_bytes && total + e->payload.size() > max_bytes && !out.empty())
+                break;
+            out.push_back(e);
+            total += e->payload.size();
+        }
+        return out;
+    }
+
+    // Frames the sender has finished transmitting: their shards can no longer be
+    // part of the receiver's current frame once they leave the window.
+    uint64_t oldest_frame() const
+    {
+        if (_entries.empty())
+            return 0;
+        return _entries.front().key.frame_idx;
+    }
+
     const entry * find(shard_key key) const
     {
         for (const auto & e: _entries)

@@ -787,6 +787,56 @@ void test_endpoint_enumeration()
         CHECK(interface_priority(endpoints[i - 1].interface_name) <= interface_priority(endpoints[i].interface_name));
 }
 
+void test_receiver_uplink_selection()
+{
+    named_case c("receiver_uplink_selection");
+    receiver_selector::config cfg;
+    cfg.confirm_samples = 2;
+    cfg.switch_ratio = 1.3;
+    cfg.quiet_us = 150'000;
+    receiver_selector selector(cfg);
+    CHECK_EQ(selector.selected(), primary);
+
+    // Secondary carries eight times as much of the stream.
+    auto feed = [&](uint64_t sample, uint64_t primary_bytes, uint64_t secondary_bytes) {
+        const auto when = t0 + std::chrono::microseconds(20'000 * sample);
+        if (primary_bytes)
+            selector.note_arrival(primary, primary_bytes, when);
+        if (secondary_bytes)
+            selector.note_arrival(secondary, secondary_bytes, when);
+        selector.note_sample(when);
+    };
+
+    feed(1, 2'000, 16'000);
+    // One confirming sample is not enough.
+    CHECK_EQ(selector.selected(), primary);
+    feed(2, 2'000, 16'000);
+    CHECK_EQ(selector.selected(), secondary);
+
+    // A quiet path that stops delivering while the other keeps going loses the
+    // uplink, and an equally good path does not take it.
+    receiver_selector::config cfg2;
+    cfg2.confirm_samples = 1;
+    cfg2.quiet_us = 100'000;
+    receiver_selector selector2(cfg2);
+    for (uint64_t sample = 1; sample <= 10; ++sample)
+    {
+        selector2.note_arrival(primary, 5'000, t0 + std::chrono::microseconds(20'000 * sample));
+        selector2.note_arrival(secondary, 5'000, t0 + std::chrono::microseconds(20'000 * sample));
+        selector2.note_sample(t0 + std::chrono::microseconds(20'000 * sample));
+    }
+    CHECK_EQ(selector2.selected(), primary);
+
+    // Primary goes silent: once it is quiet and the other is delivering, the
+    // uplink moves immediately.
+    for (uint64_t sample = 11; sample <= 20; ++sample)
+    {
+        selector2.note_arrival(secondary, 5'000, t0 + std::chrono::microseconds(20'000 * sample));
+        selector2.note_sample(t0 + std::chrono::microseconds(20'000 * sample));
+    }
+    CHECK_EQ(selector2.selected(), secondary);
+}
+
 } // namespace
 
 int main()
@@ -814,6 +864,7 @@ int main()
     test_endpoint_parsing_and_links();
     test_secondary_endpoint_selection();
     test_endpoint_enumeration();
+    test_receiver_uplink_selection();
 
     if (failures)
     {

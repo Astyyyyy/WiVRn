@@ -177,6 +177,10 @@ public:
 	void operator()(from_headset::hid::input && e);
 	void operator()(from_headset::timesync_response &&);
 	void operator()(from_headset::feedback &&);
+	// Offered during the handshake, consumed in wivrn_connection::init; the
+	// steady-state visitor only has to accept the type.
+	void operator()(from_headset::multipath_offer &&) {}
+	void operator()(from_headset::multipath_feedback &&);
 	void operator()(from_headset::battery &&);
 	void operator()(from_headset::visibility_mask_changed &&);
 	void operator()(from_headset::session_state_changed &&);
