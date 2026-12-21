@@ -301,7 +301,21 @@ void wivrn::wivrn_connection::init(std::stop_token stop_token, std::function<voi
 
 	control.send(to_headset::handshake{.stream_port = port});
 
-	auto [stream_handshake, client_port] = receive(10s, true);
+	auto handshake_result = receive(10s, true);
+	auto stream_handshake = std::move(handshake_result.first);
+	int client_port = handshake_result.second;
+
+	// The offer precedes the stream handshake by design, so it can be the first
+	// thing read here. Keep it for the negotiation below: failing the session
+	// over an optional feature is the one outcome multipath must never cause.
+	while (std::holds_alternative<from_headset::multipath_offer>(stream_handshake))
+	{
+		_multipath_early_offer = std::get<from_headset::multipath_offer>(stream_handshake);
+		multipath_log("secondary offer received during the stream handshake");
+		auto next = receive(10s, true);
+		stream_handshake = std::move(next.first);
+		client_port = next.second;
+	}
 
 	// Check the packet type
 	if (not std::holds_alternative<from_headset::handshake>(stream_handshake))
@@ -369,6 +383,7 @@ void wivrn::wivrn_connection::reset(std::stop_token stop, TCP && tcp, std::funct
 	if (secondary)
 		secondary = decltype(secondary)(-1);
 	_multipath_active = false;
+	_multipath_early_offer.reset();
 	_stream_keys.reset();
 	_uplink_path_index.store(-1);
 	_templates.clear();
@@ -441,8 +456,16 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 	try
 	{
 		multipath::endpoint offer{};
+		if (_multipath_early_offer)
+		{
+			offer.interface_name = _multipath_early_offer->interface_name;
+			offer.address = _multipath_early_offer->local_address;
+			offer.prefix_length = _multipath_early_offer->prefix_length;
+			offer.ipv4 = offer.address.find(':') == std::string::npos;
+			_multipath_early_offer.reset();
+		}
 		const auto offer_deadline = std::chrono::steady_clock::now() + multipath_offer_wait;
-		while (std::chrono::steady_clock::now() < offer_deadline)
+		while (offer.address.empty() && std::chrono::steady_clock::now() < offer_deadline)
 		{
 			if (stop_token.stop_requested())
 				return {};

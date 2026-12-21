@@ -347,6 +347,19 @@ void wivrn_session::multipath_finish()
 	try
 	{
 		std::optional<to_headset::multipath_accept> accept;
+		if (_multipath_answer)
+		{
+			if (auto * accepted = std::get_if<to_headset::multipath_accept>(&*_multipath_answer))
+				accept = *accepted;
+			else if (auto * rejected = std::get_if<to_headset::multipath_reject>(&*_multipath_answer))
+				spdlog::info("Multipath: server rejected the secondary path ({}), single link retained", rejected->reason);
+			_multipath_answer.reset();
+			if (not accept)
+			{
+				_offered_local_address.clear();
+				return;
+			}
+		}
 		const auto accept_deadline = std::chrono::steady_clock::now() + 1s;
 		while (not accept && not timed_out(accept_deadline))
 		{

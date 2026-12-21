@@ -74,6 +74,10 @@ private:
 	// Packets read while waiting for the secondary answer: the control socket is
 	// shared, so nothing may be swallowed.
 	std::vector<to_headset::packets> _control_backlog;
+	// The server answers the secondary endpoint offer while the handshake is
+	// still being waited for, where the visitor only looks for the handshake
+	// packet. Without this the answer would be visited and dropped.
+	std::optional<to_headset::packets> _multipath_answer;
 	// -1 keeps the primary socket; the receiver chooses this from delivery
 	// evidence, not from what the sender decided.
 	std::atomic<int8_t> _uplink_path{-1};
@@ -153,6 +157,17 @@ public:
 	template <typename T>
 	int poll(T && visitor, std::chrono::milliseconds timeout)
 	{
+		auto visit = [&](auto && packet) {
+			const bool answering = std::holds_alternative<to_headset::multipath_accept>(packet)
+			                       || std::holds_alternative<to_headset::multipath_reject>(packet);
+			if (answering and not _multipath_active and not _multipath_answer)
+			{
+				_multipath_answer = std::move(packet);
+				return;
+			}
+			std::visit(std::forward<T>(visitor), std::forward<decltype(packet)>(packet));
+		};
+
 		pollfd fds[3] = {};
 		fds[0].events = POLLIN;
 		fds[0].fd = stream.get_fd();
@@ -164,7 +179,7 @@ public:
 		if (not _control_backlog.empty())
 		{
 			for (auto & packet: _control_backlog)
-				std::visit(std::forward<T>(visitor), std::move(packet));
+				visit(std::move(packet));
 			_control_backlog.clear();
 		}
 
@@ -173,16 +188,16 @@ public:
 		{
 			multipath::path_scope scope(multipath::primary);
 			while (auto packet = stream.receive_pending(&bytes_received_))
-				std::visit(std::forward<T>(visitor), std::move(*packet));
+				visit(std::move(*packet));
 		}
 		if (secondary)
 		{
 			multipath::path_scope scope(multipath::secondary);
 			while (auto packet = secondary.receive_pending(&bytes_received_))
-				std::visit(std::forward<T>(visitor), std::move(*packet));
+				visit(std::move(*packet));
 		}
 		while (auto packet = control.receive_pending(&bytes_received_))
-			std::visit(std::forward<T>(visitor), std::move(*packet));
+			visit(std::move(*packet));
 
 		int r = ::poll(fds, std::size(fds), timeout.count());
 		if (r < 0)
@@ -202,7 +217,7 @@ public:
 			multipath::path_scope scope(multipath::primary);
 			auto packet = stream.receive(&bytes_received_);
 			if (packet)
-				std::visit(std::forward<T>(visitor), std::move(*packet));
+				visit(std::move(*packet));
 		}
 
 		if (fds[2].revents & POLLIN)
@@ -210,14 +225,14 @@ public:
 			multipath::path_scope scope(multipath::secondary);
 			auto packet = secondary.receive(&bytes_received_);
 			if (packet)
-				std::visit(std::forward<T>(visitor), std::move(*packet));
+				visit(std::move(*packet));
 		}
 
 		if (fds[1].revents & POLLIN)
 		{
 			auto packet = control.receive(&bytes_received_);
 			if (packet)
-				std::visit(std::forward<T>(visitor), std::move(*packet));
+				visit(std::move(*packet));
 		}
 
 		return r;
