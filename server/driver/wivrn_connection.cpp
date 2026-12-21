@@ -614,6 +614,23 @@ std::optional<wivrn::from_headset::packets> wivrn::wivrn_connection::multipath_n
 	return {};
 }
 
+void wivrn::wivrn_connection::multipath_log_state(std::chrono::steady_clock::time_point now)
+{
+	// Callers hold _video_send_mutex. Feedback is not required for this to run:
+	// a path that has stopped reporting is exactly the case worth seeing.
+	if (not _multipath_scheduler or not _multipath_config or _multipath_config->log_interval_ms == 0)
+		return;
+	if (now < _multipath_log_next)
+		return;
+	_multipath_log_next = now + std::chrono::milliseconds(_multipath_config->log_interval_ms);
+	multipath_log(_multipath_scheduler->state_line() + " batches=" + std::to_string(_multipath_batches)
+	              + " dup_bytes=" + std::to_string(_multipath_duplicated_bytes)
+	              + " retransmit_bytes=" + std::to_string(_multipath_retransmitted_bytes)
+	              + " cache_bytes=" + std::to_string(_multipath_cache ? _multipath_cache->bytes() : 0)
+	              + " cache_entries=" + std::to_string(_multipath_cache ? _multipath_cache->entries() : 0)
+	              + " pending_bytes=" + std::to_string(_multipath_cache ? _multipath_cache->pending_bytes() : 0));
+}
+
 void wivrn::wivrn_connection::multipath_poll_secondary()
 {
 	if (not _multipath_secondary)
@@ -772,15 +789,7 @@ void wivrn::wivrn_connection::handle_multipath_feedback(const from_headset::mult
 	const auto now = std::chrono::steady_clock::now();
 	_multipath_scheduler->note_feedback(fb, now);
 
-	// The only runtime view of the scheduler: per-path state plus what the
-	// sender spent on duplication and retransmission.
-	if (_multipath_config && _multipath_config->log_interval_ms != 0 && now >= _multipath_log_next)
-	{
-		_multipath_log_next = now + std::chrono::milliseconds(_multipath_config->log_interval_ms);
-		multipath_log(_multipath_scheduler->state_line() + " batches=" + std::to_string(_multipath_batches)
-		              + " dup_bytes=" + std::to_string(_multipath_duplicated_bytes)
-		              + " retransmit_bytes=" + std::to_string(_multipath_retransmitted_bytes));
-	}
+	multipath_log_state(now);
 
 	// The receiver's current frame tells which frames can no longer contribute
 	// to a decode, releasing the shard cache and its templates.
@@ -1137,10 +1146,5 @@ void wivrn::wivrn_connection::send_video_batch_multipath(std::span<to_headset::v
 		if (on_path[multipath::primary][i] and on_path[multipath::secondary][i])
 			_multipath_duplicated_bytes += infos[i].wire_bytes;
 
-	if (++_multipath_batches % 128 == 0)
-		multipath_log(sched.state_line() + " duplicated_bytes=" + std::to_string(_multipath_duplicated_bytes)
-		              + " retransmitted_bytes=" + std::to_string(_multipath_retransmitted_bytes)
-		              + " cache_bytes=" + std::to_string(_multipath_cache->bytes())
-		              + " cache_entries=" + std::to_string(_multipath_cache->entries())
-		              + " pending_bytes=" + std::to_string(_multipath_cache->pending_bytes()));
+	multipath_log_state(now);
 }

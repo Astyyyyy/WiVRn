@@ -162,6 +162,10 @@ private:
 	// Secondary socket traffic after the accept: confirm the headset on it, or
 	// give up and keep the session single-link. Never throws.
 	void multipath_poll_secondary();
+	// One line a second by default: what the scheduler believes about each path
+	// plus what the sender spent on duplication and retransmission. Throttled
+	// here so it cannot land on the video send path at batch cadence.
+	void multipath_log_state(std::chrono::steady_clock::time_point now);
 	void multipath_confirm_secondary(const sockaddr_in6 & peer_address);
 	void multipath_abandon_secondary(const char * reason);
 

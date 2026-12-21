@@ -144,6 +144,14 @@ void scenes::stream::process_packets()
 		{
 			network_session->poll(*this, std::chrono::milliseconds(500));
 
+			// The secondary path is confirmed once the session loop is running,
+			// which is after this loop starts, so the receiver has to notice it
+			// rather than only sampling the state here at startup. Without this
+			// the headset accounts for nothing and sends no feedback, and the
+			// sender then schedules against a receiver that never answers.
+			if (not _multipath_active)
+				multipath_configure();
+
 			if (_multipath_active)
 				multipath_send_feedback();
 		}
