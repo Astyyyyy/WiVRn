@@ -157,6 +157,9 @@ void test_arrival_model_units()
     named_case c("arrival_model_units");
     config cfg;
     cfg.min_capacity_bps = 1;
+    // This case pins the arrival arithmetic term by term; pacing has its own
+    // cases below, and its charge would otherwise be folded into these sums.
+    cfg.pacing_enabled = false;
     scheduler sched(cfg);
     sched.note_path_up(secondary, 100'000'000); // 100 Mbps
     // No latency samples yet: base projection is 500 us. Outstanding 1,250,000
@@ -935,9 +938,38 @@ void test_config_environment()
     CHECK(threw);
     unsetenv("WIVRN_MULTIPATH_LOG_MS");
 
+    setenv("WIVRN_MULTIPATH_PACING", "0", 1);
+    setenv("WIVRN_MULTIPATH_PACING_WINDOW_US", "2000", 1);
+    setenv("WIVRN_MULTIPATH_PACING_GAIN_PCT", "75", 1);
+    setenv("WIVRN_MULTIPATH_PACING_MAX_DEBT_US", "30000", 1);
+    auto paced = config::from_env();
+    CHECK_EQ(paced.pacing_window_us, uint64_t(2'000));
+    CHECK_EQ(paced.pacing_gain_pct, uint64_t(75));
+    CHECK_EQ(paced.pacing_max_debt_us, uint64_t(30'000));
+    unsetenv("WIVRN_MULTIPATH_PACING");
+    unsetenv("WIVRN_MULTIPATH_PACING_WINDOW_US");
+    unsetenv("WIVRN_MULTIPATH_PACING_GAIN_PCT");
+    unsetenv("WIVRN_MULTIPATH_PACING_MAX_DEBT_US");
+
+    setenv("WIVRN_MULTIPATH_PACING_GAIN_PCT", "150", 1);
+    threw = false;
+    try
+    {
+        auto c2 = config::from_env();
+        (void)c2;
+    }
+    catch (const std::exception &)
+    {
+        threw = true;
+    }
+    CHECK(threw);
+    unsetenv("WIVRN_MULTIPATH_PACING_GAIN_PCT");
+
     auto defaults = config::from_env();
     CHECK(defaults.mode == mode::adaptive);
     CHECK_EQ(defaults.log_interval_ms, uint64_t(1000));
+    CHECK(defaults.pacing_enabled);
+    CHECK_EQ(defaults.pacing_gain_pct, uint64_t(90));
 }
 
 void test_path_up_down_transitions()
@@ -1090,6 +1122,162 @@ void test_receiver_uplink_selection()
     CHECK_EQ(selector2.selected(), secondary);
 }
 
+
+// Pacing: submission rate is bounded by the path's own capacity estimate, so a
+// burst the receiver cannot yet account for costs the path wire time instead of
+// disappearing into a socket buffer the driver then drops from.
+void test_pacing_charges_bursts_and_pays_off()
+{
+    named_case c("pacing_charges_bursts_and_pays_off");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000; // 12.5 MB/s at full gain
+    cfg.pacing_gain_pct = 100;
+    cfg.pacing_max_debt_us = 200'000;
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+    CHECK_EQ(sched.pacing_penalty_us(primary), uint64_t(0));
+
+    // 1 MB on a 12.5 MB/s path is 80 ms of wire time, charged in full.
+    sched.note_submitted(primary, 1'000'000, t0);
+    CHECK_EQ(sched.state(primary).pace_debt_bytes, uint64_t(1'000'000));
+    CHECK_EQ(sched.pacing_penalty_us(primary), uint64_t(80'000));
+
+    // The estimate pays the debt off at the drain rate: half gone after 40 ms.
+    sched.note_submitted(primary, 0, at_us(40'000));
+    CHECK_EQ(sched.state(primary).pace_debt_bytes, uint64_t(500'000));
+    CHECK_EQ(sched.pacing_penalty_us(primary), uint64_t(40'000));
+
+    // Debt is capped, so a wildly wrong estimate costs bounded influence and
+    // cannot write a path off for ever.
+    scheduler burst(cfg);
+    burst.note_path_up(secondary, cfg.initial_capacity_bps);
+    burst.note_submitted(primary, 100'000'000, t0);
+    const uint64_t cap_bytes = cfg.initial_capacity_bps * cfg.pacing_max_debt_us / 8'000'000ull;
+    CHECK_EQ(burst.state(primary).pace_debt_bytes, cap_bytes);
+    CHECK_EQ(burst.pacing_penalty_us(primary), cfg.pacing_max_debt_us);
+}
+
+void test_pacing_gain_sets_the_drain_rate()
+{
+    named_case c("pacing_gain_sets_the_drain_rate");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+    cfg.pacing_max_debt_us = 200'000;
+    std::array<uint64_t, 2> debts{};
+    for (size_t i = 0; i < 2; ++i)
+    {
+        auto c2 = cfg;
+        c2.pacing_gain_pct = i == 0 ? 100 : 50;
+        scheduler sched(c2);
+        sched.note_path_up(secondary, c2.initial_capacity_bps);
+        sched.note_submitted(primary, 1'000'000, t0);
+        sched.note_submitted(primary, 0, at_us(20'000));
+        // 20 ms of a 100 Mbps path drains 250 kB; at half gain only 125 kB.
+        debts[i] = sched.state(primary).pace_debt_bytes;
+    }
+    CHECK_EQ(debts[0], uint64_t(750'000));
+    CHECK_EQ(debts[1], uint64_t(875'000));
+}
+
+void test_pacing_prices_a_queue_the_receiver_cannot_see()
+{
+    named_case c("pacing_prices_a_queue_the_receiver_cannot_see");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+    cfg.pacing_max_debt_us = 200'000;
+    cfg.duplication_budget_bytes = 0;
+    cfg.duplicate_control_shards = false;
+
+    auto retire_primary = [](scheduler & s)
+    {
+        feedback seed;
+        seed.seq = 1;
+        s.note_feedback(seed, t0);
+        feedback fb;
+        fb.seq = 2;
+        fb.paths[primary].has_last_frame = true;
+        fb.paths[primary].last_frame_idx = 12;
+        s.note_feedback(fb, at_us(9'000));
+    };
+
+    scheduler sched(cfg);
+    sched.note_path_up(secondary, cfg.initial_capacity_bps);
+    // The kernel accepted 2 MB of frame 10 on the primary and the receiver has
+    // moved past it, so the queue projection is empty.
+    sched.note_submitted(primary, 2'000'000, t0);
+    sched.note_frame_bytes(primary, 10, 2'000'000);
+    retire_primary(sched);
+    CHECK_EQ(sched.outstanding_bytes(primary), uint64_t(0));
+    // Pacing still prices what was put on the wire: 2 MB at 100 Mbps is 160 ms.
+    CHECK_EQ(sched.state(primary).pace_debt_bytes, uint64_t(2'000'000));
+    CHECK_EQ(sched.pacing_penalty_us(primary), uint64_t(160'000));
+
+    auto shards = make_shards(20, 20);
+    auto p = sched.schedule(shards, at_us(9'000));
+    // Nothing is withheld and nothing is dropped: every shard is still placed,
+    // but a path behind its estimate loses the work to the other one.
+    CHECK_EQ(p.shards[primary].size() + p.shards[secondary].size(), size_t(20));
+    CHECK_EQ(p.shards[secondary].size(), size_t(20));
+    CHECK_EQ(sched.state(primary).pace_steered, uint64_t(20));
+    CHECK_EQ(sched.state(secondary).pace_steered, uint64_t(0));
+
+    // With pacing off the same history keeps the allocation it had before.
+    config off = cfg;
+    off.pacing_enabled = false;
+    scheduler plain(off);
+    plain.note_path_up(secondary, off.initial_capacity_bps);
+    plain.note_submitted(primary, 2'000'000, t0);
+    plain.note_frame_bytes(primary, 10, 2'000'000);
+    retire_primary(plain);
+    CHECK_EQ(plain.state(primary).pace_debt_bytes, uint64_t(0));
+    auto p2 = plain.schedule(shards, at_us(9'000));
+    // Without pacing the two equal paths still share the batch out, which is
+    // exactly the allocation the 2 MB already on the primary used to leave.
+    CHECK_EQ(p2.shards[primary].size(), size_t(10));
+    CHECK_EQ(p2.shards[secondary].size(), size_t(10));
+    CHECK_EQ(plain.state(primary).pace_steered, uint64_t(0));
+}
+
+void test_pacing_leaves_single_link_and_controls_alone()
+{
+    named_case c("pacing_leaves_single_link_and_controls_alone");
+    config cfg;
+    cfg.initial_capacity_bps = 100'000'000;
+    cfg.pacing_max_debt_us = 200'000;
+    auto shards = make_shards(20, 55);
+
+    // One usable path: there is nowhere to steer to, so no debt may be charged
+    // and the path must still carry the whole stream.
+    scheduler single(cfg);
+    single.note_submitted(primary, 5'000'000, t0);
+    CHECK_EQ(single.state(primary).pace_debt_bytes, uint64_t(0));
+    CHECK_EQ(single.pacing_penalty_us(primary), uint64_t(0));
+    auto ps = single.schedule(shards, t0);
+    CHECK_EQ(ps.shards[primary].size(), size_t(20));
+    CHECK_EQ(single.state(primary).pace_steered, uint64_t(0));
+
+    // The experimental controls keep their documented allocation even with both
+    // paths up and one of them far behind its estimate.
+    for (mode m: {mode::off, mode::fixed_split, mode::full_redundancy})
+    {
+        auto c2 = cfg;
+        c2.mode = m;
+        c2.duplicate_control_shards = false;
+        scheduler sched(c2);
+        sched.note_path_up(secondary, c2.initial_capacity_bps);
+        sched.note_submitted(primary, 5'000'000, t0);
+        CHECK_EQ(sched.pacing_penalty_us(primary), uint64_t(0));
+        auto p = sched.schedule(shards, t0);
+        CHECK_EQ(sched.state(primary).pace_steered, uint64_t(0));
+        if (m == mode::off)
+            CHECK_EQ(p.shards[primary].size(), size_t(20));
+        else if (m == mode::fixed_split)
+            CHECK_EQ(p.shards[primary].size() + p.shards[secondary].size(), size_t(20));
+        else
+            CHECK_EQ(p.duplicated_bytes, uint64_t(20 * 1400));
+    }
+}
+
 } // namespace
 
 int main()
@@ -1107,6 +1295,10 @@ int main()
     test_abandoned_path_recovers_without_traffic();
     test_blind_recovery_is_capped();
     test_delivery_sample_ends_blind_recovery();
+    test_pacing_charges_bursts_and_pays_off();
+    test_pacing_gain_sets_the_drain_rate();
+    test_pacing_prices_a_queue_the_receiver_cannot_see();
+    test_pacing_leaves_single_link_and_controls_alone();
     test_capacity_falls_fast_and_rises_slowly();
     test_excessive_jitter_marks_path_degraded();
     test_duplicate_feedback_is_ignored();

@@ -136,6 +136,23 @@ struct config
     bool retransmit_enabled = true;
     uint64_t retransmit_budget_bytes_per_s = 30'000'000;
 
+    // Submission pacing. Receiver feedback credits delivered bytes, so a burst
+    // sitting in the kernel and device queue is invisible to the projection:
+    // UDP reports success for datagrams the driver then drops. Pacing charges
+    // each submission against the path's own estimated drain rate and prices
+    // the unpaid part as extra wire time, so a path that is already behind its
+    // estimate loses work to the other one instead of absorbing the burst in a
+    // socket buffer. The debt is capped, so a wrong estimate costs a bounded
+    // amount of influence and cannot write a path off for ever.
+    bool pacing_enabled = true;
+    // Granularity of the drain accounting; a burst bigger than the estimate
+    // can carry in this window is debt.
+    uint64_t pacing_window_us = 4'000;
+    // Share of the capacity estimate the path is allowed to be fed at.
+    uint64_t pacing_gain_pct = 90;
+    // Largest debt worth charging, as wire time on the path itself.
+    uint64_t pacing_max_debt_us = 20'000;
+
     // Bounded store of recent shard payloads, used for pending flushes and
     // retransmissions.
     uint64_t shard_cache_bytes = 512 * 1024;
@@ -210,11 +227,16 @@ struct config
         real("WIVRN_MULTIPATH_CAPACITY_FALL", c.capacity_fall);
         real("WIVRN_MULTIPATH_CAPACITY_RISE", c.capacity_rise);
         real("WIVRN_MULTIPATH_CONGESTION_LIMIT", c.duplication_congestion_limit);
+        u64("WIVRN_MULTIPATH_PACING_WINDOW_US", c.pacing_window_us);
+        u64("WIVRN_MULTIPATH_PACING_GAIN_PCT", c.pacing_gain_pct);
+        u64("WIVRN_MULTIPATH_PACING_MAX_DEBT_US", c.pacing_max_debt_us);
 
         if (const char * v = std::getenv("WIVRN_MULTIPATH_RETRANSMIT"))
             c.retransmit_enabled = std::string_view(v) != "0";
         if (const char * v = std::getenv("WIVRN_MULTIPATH_UPLINK"))
             c.uplink_steering = std::string_view(v) != "0";
+        if (const char * v = std::getenv("WIVRN_MULTIPATH_PACING"))
+            c.pacing_enabled = std::string_view(v) != "0";
 
         if (c.min_capacity_bps == 0 or c.min_capacity_bps > c.max_capacity_bps)
             throw std::runtime_error("Invalid WIVRN_MULTIPATH_MIN_KBPS");
@@ -226,6 +248,12 @@ struct config
             throw std::runtime_error("Invalid WIVRN_MULTIPATH_DEADLINE_US");
         if (c.shard_cache_bytes == 0 or c.shard_cache_frames == 0)
             throw std::runtime_error("Invalid WIVRN_MULTIPATH_CACHE_BYTES/CACHE_FRAMES");
+        if (c.pacing_window_us == 0)
+            throw std::runtime_error("Invalid WIVRN_MULTIPATH_PACING_WINDOW_US");
+        if (c.pacing_gain_pct == 0 or c.pacing_gain_pct > 100)
+            throw std::runtime_error("Invalid WIVRN_MULTIPATH_PACING_GAIN_PCT");
+        if (c.pacing_max_debt_us < 1000)
+            throw std::runtime_error("Invalid WIVRN_MULTIPATH_PACING_MAX_DEBT_US");
 
         return c;
     }
@@ -301,6 +329,14 @@ struct path_state
     time_point last_progress{};
     time_point last_feedback{};
     time_point enabled_at{};
+    // Pacing debt: bytes submitted on this path that its capacity estimate has
+    // not drained yet, capped at pacing_max_debt_us of wire time. It is the
+    // estimate's own bound on queues the receiver cannot report.
+    uint64_t pace_debt_bytes = 0;
+    // Shards pacing moved off this path, so the effect is measured rather than
+    // inferred from the split afterwards.
+    uint64_t pace_steered = 0;
+    time_point pace_refill_at{};
 };
 
 class scheduler
@@ -358,6 +394,9 @@ class scheduler
         s.latency_ewma_us = 0;
         s.jitter_ewma_us = 0;
         s.penalty_from_stall = false;
+        s.pace_debt_bytes = 0;
+        s.pace_steered = 0;
+        s.pace_refill_at = {};
         s.last_progress = clock::now();
         s.enabled_at = s.last_progress;
     }
@@ -400,11 +439,25 @@ class scheduler
         return projected_arrival_us_with(p, extra_bytes, outstanding_bytes(p));
     }
 
+    // What pacing charges a path, as microseconds of wire time. Zero when
+    // pacing is off, which keeps single-link operation and the fixed-split and
+    // full-redundancy controls exactly as they were.
+    uint64_t pacing_penalty_us(path_index p) const
+    {
+        const auto & s = _paths[p];
+        if (not pacing_active() or s.pace_debt_bytes == 0)
+            return 0;
+        const uint64_t capacity = std::clamp(s.est_capacity_bps, _cfg.min_capacity_bps, _cfg.max_capacity_bps);
+        return s.pace_debt_bytes * 8'000'000ull / capacity;
+    }
+
     // Kernel accepted bytes. Not delivery: outstanding grows here and only
     // shrinks on receiver feedback.
     void note_submitted(path_index p, uint64_t bytes, time_point now)
     {
-        _paths[p].submitted_bytes += bytes;
+        auto & s = _paths[p];
+        s.submitted_bytes += bytes;
+        note_pacing_charge(s, bytes, now);
         if (_first_submit == time_point{})
             _first_submit = now;
     }
@@ -720,17 +773,31 @@ class scheduler
             else
             {
                 uint64_t best = std::numeric_limits<uint64_t>::max();
+                uint64_t best_unpaced = std::numeric_limits<uint64_t>::max();
+                path_index best_unpaced_path = primary;
                 for (size_t j = 0; j < path_count; ++j)
                 {
                     if (not _paths[j].usable)
                         continue;
+                    const uint64_t pace_us = pacing_penalty_us(path_index(j));
                     const uint64_t arrival = projected_arrival_us_with(path_index(j), shard.wire_bytes, projected_outstanding[j]);
                     if (arrival < best)
                     {
                         best = arrival;
                         chosen = path_index(j);
                     }
+                    // The same comparison with the pacing term taken back out,
+                    // so a shard that pacing moved is counted at the moment it
+                    // moves rather than guessed from the split afterwards.
+                    const uint64_t unpaced = arrival > pace_us ? arrival - pace_us : 0;
+                    if (unpaced < best_unpaced)
+                    {
+                        best_unpaced = unpaced;
+                        best_unpaced_path = path_index(j);
+                    }
                 }
+                if (best_unpaced_path != chosen)
+                    _paths[best_unpaced_path].pace_steered++;
             }
 
             p.shards[chosen].push_back(uint16_t(i));
@@ -814,7 +881,8 @@ class scheduler
             out << " p" << i << "{" << (s.usable ? "up" : "down") << (s.healthy ? "" : ",degraded")
                 << ",cap_mbps=" << (s.est_capacity_bps / 1'000'000) << ",outstanding=" << outstanding_bytes(path_index(i))
                 << ",lat_us=" << s.latency_ewma_us << ",jit_us=" << s.jitter_ewma_us << ",stalls=" << s.stall_events
-                << ",retired=" << s.retired_bytes << ",dup=" << s.duplicate_shards
+                << ",retired=" << s.retired_bytes << ",pace_us=" << pacing_penalty_us(path_index(i))
+                << ",pace_steered=" << s.pace_steered << ",dup=" << s.duplicate_shards
                 << ",reorder=" << s.reorder_events << ",missing=" << s.missing_shards << "}";
         }
         return out.str();
@@ -888,7 +956,7 @@ class scheduler
         uint64_t penalty_us = static_cast<uint64_t>(_cfg.jitter_weight * double(s.jitter_ewma_us));
         if (not s.healthy)
             penalty_us += _cfg.degraded_penalty_us;
-        return queue_us + penalty_us + base_us;
+        return queue_us + penalty_us + pacing_penalty_us(p) + base_us;
     }
 
     size_t usable_path_count() const
@@ -920,6 +988,34 @@ class scheduler
 
     config _cfg;
     std::array<path_state, path_count> _paths{};
+    // Pacing only applies where there is a second path to steer to: a lone
+    // link has nowhere to move bytes, and the fixed-split and full-redundancy
+    // controls stay the faithful experiments they were measured as.
+    bool pacing_active() const
+    {
+        return _cfg.pacing_enabled && _cfg.mode == mode::adaptive && multipath_active();
+    }
+
+    // Feed a submission into the path's drain accounting: the estimate says the
+    // path drains capacity x gain per unit time, so anything submitted faster
+    // than that is debt and costs the path wire time until the estimate says it
+    // has been paid off.
+    void note_pacing_charge(path_state & s, uint64_t bytes, time_point now)
+    {
+        if (not pacing_active())
+            return;
+        const uint64_t capacity = std::clamp(s.est_capacity_bps, _cfg.min_capacity_bps, _cfg.max_capacity_bps);
+        const uint64_t debt_cap_bytes = capacity * _cfg.pacing_max_debt_us / 8'000'000ull;
+        if (s.pace_refill_at == time_point{})
+            s.pace_refill_at = now;
+        const uint64_t elapsed_us = uint64_t(std::max<int64_t>(0, (now - s.pace_refill_at) / std::chrono::microseconds(1)));
+        s.pace_refill_at = now;
+        const uint64_t drained = capacity * _cfg.pacing_gain_pct / 100 * elapsed_us / 8'000'000ull;
+        const uint64_t charged = s.pace_debt_bytes + bytes;
+        const uint64_t debt = charged > drained ? charged - drained : 0;
+        s.pace_debt_bytes = std::min(debt, debt_cap_bytes);
+    }
+
     std::array<frame_submit, frame_submit_slots> _frame_submit{};
     std::array<frame_bytes_slot, frame_bytes_slots> _frame_bytes{};
     std::array<deadline_slot, 16> _deadlines{};
