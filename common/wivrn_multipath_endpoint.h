@@ -114,6 +114,20 @@ inline std::string address_to_text(const sockaddr_in6 & address)
     return buffer;
 }
 
+// The same address in the one spelling everything compares against. A socket's
+// own IPv4 address comes back from getnameinfo as `::ffff:a.b.c.d` because the
+// WiVRn sockets are AF_INET6 dual-stack, while endpoint enumeration lists that
+// same address as `a.b.c.d`; the two spellings parse to the same bytes, so
+// anything matching addresses to interfaces has to canonicalise first. Text that
+// does not parse (a scoped link-local address, say) is returned unchanged.
+inline std::string canonical_address_text(const std::string & text)
+{
+    const auto parsed = parse_address(text);
+    if (!parsed)
+        return text;
+    return address_to_text(*parsed);
+}
+
 // Compare the first prefix_length bits. IPv4-mapped addresses compare as IPv4
 // with a maximum of 32 bits, so a /64 never accidentally matches a v4 pair.
 inline bool same_link(const std::string & a, const std::string & b, uint8_t prefix_length)

@@ -483,8 +483,14 @@ std::string safe_tx_iface(std::string_view name)
 // interface, so reuse it instead of a second route lookup.
 std::string interface_for_address_text(const std::string & address)
 {
+	// The stream socket is AF_INET6 dual-stack, so its own IPv4 address arrives
+	// here as `::ffff:a.b.c.d` while enumeration lists `a.b.c.d`. Without
+	// canonicalising, the primary path's egress queue was never resolved and
+	// pacing ran estimate-only on that path (measured: the probe reported only
+	// the secondary, whose interface name comes from negotiation instead).
+	const std::string canonical = wivrn::multipath::canonical_address_text(address);
 	for (const auto & endpoint: wivrn::multipath::enumerate_endpoints())
-		if (endpoint.address == address)
+		if (endpoint.address == canonical)
 			return endpoint.interface_name;
 	return {};
 }

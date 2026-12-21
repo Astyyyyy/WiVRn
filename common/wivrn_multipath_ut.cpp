@@ -11,6 +11,7 @@
 #include "wivrn_shard_cache.h"
 
 #include <cstdlib>
+#include <cstring>
 #include <iostream>
 #include <set>
 #include <string>
@@ -943,6 +944,7 @@ void test_config_environment()
     setenv("WIVRN_MULTIPATH_PACING_GAIN_PCT", "75", 1);
     setenv("WIVRN_MULTIPATH_PACING_MAX_DEBT_US", "30000", 1);
     auto paced = config::from_env();
+    CHECK(not paced.pacing_enabled);
     CHECK_EQ(paced.pacing_window_us, uint64_t(2'000));
     CHECK_EQ(paced.pacing_gain_pct, uint64_t(75));
     CHECK_EQ(paced.pacing_max_debt_us, uint64_t(30'000));
@@ -988,7 +990,13 @@ void test_config_environment()
     auto defaults = config::from_env();
     CHECK(defaults.mode == mode::adaptive);
     CHECK_EQ(defaults.log_interval_ms, uint64_t(1000));
-    CHECK(defaults.pacing_enabled);
+    // Pacing ships off after the first matched comparison measured it, and the
+    // knob has to turn it on regardless.
+    CHECK(not defaults.pacing_enabled);
+    CHECK(defaults.queue_feedback_enabled);
+    setenv("WIVRN_MULTIPATH_PACING", "1", 1);
+    CHECK(config::from_env().pacing_enabled);
+    unsetenv("WIVRN_MULTIPATH_PACING");
     CHECK_EQ(defaults.pacing_gain_pct, uint64_t(90));
 }
 
@@ -1092,6 +1100,32 @@ void test_endpoint_enumeration()
         CHECK(interface_priority(endpoints[i - 1].interface_name) <= interface_priority(endpoints[i].interface_name));
 }
 
+void test_address_canonicalization()
+{
+    named_case c("address_canonicalization");
+    // A dual-stack socket reports its own IPv4 address as `::ffff:a.b.c.d`,
+    // while endpoint enumeration lists the same address as `a.b.c.d`. The
+    // egress-queue probe compared those spellings as text and never resolved
+    // the primary path's interface on the host, so matching must canonicalise.
+    CHECK_EQ(canonical_address_text("::ffff:192.168.1.168"), std::string("192.168.1.168"));
+    CHECK_EQ(canonical_address_text("192.168.1.168"), std::string("192.168.1.168"));
+    CHECK_EQ(canonical_address_text("::ffff:10.86.200.234"), std::string("10.86.200.234"));
+    // Canonical mapped text must carry no colon left, which is what makes the
+    // endpoint-list spelling and the socket spelling one comparable key.
+    CHECK(canonical_address_text("::ffff:10.86.200.234").find(':') == std::string::npos);
+    {
+        const auto mapped = parse_address("::ffff:192.168.1.168");
+        const auto dotted = parse_address("192.168.1.168");
+        CHECK(mapped.has_value());
+        CHECK(dotted.has_value());
+        CHECK(std::memcmp(&mapped->sin6_addr, &dotted->sin6_addr, sizeof(in6_addr)) == 0);
+    }
+    // Real IPv6 and unparsable text are left alone: nothing is invented here.
+    CHECK_EQ(canonical_address_text("2001:db8::1"), std::string("2001:db8::1"));
+    CHECK_EQ(canonical_address_text("fe80::1%wlan0"), std::string("fe80::1%wlan0"));
+    CHECK_EQ(canonical_address_text("not an address"), std::string("not an address"));
+}
+
 void test_receiver_uplink_selection()
 {
     named_case c("receiver_uplink_selection");
@@ -1150,6 +1184,7 @@ void test_pacing_charges_bursts_and_pays_off()
 {
     named_case c("pacing_charges_bursts_and_pays_off");
     config cfg;
+    cfg.pacing_enabled = true; // off by default; this case is about the mechanism
     cfg.initial_capacity_bps = 100'000'000; // 12.5 MB/s at full gain
     cfg.pacing_gain_pct = 100;
     cfg.pacing_max_debt_us = 200'000;
@@ -1181,6 +1216,7 @@ void test_pacing_gain_sets_the_drain_rate()
 {
     named_case c("pacing_gain_sets_the_drain_rate");
     config cfg;
+    cfg.pacing_enabled = true;
     cfg.initial_capacity_bps = 100'000'000;
     cfg.pacing_max_debt_us = 200'000;
     std::array<uint64_t, 2> debts{};
@@ -1203,6 +1239,7 @@ void test_pacing_prices_a_queue_the_receiver_cannot_see()
 {
     named_case c("pacing_prices_a_queue_the_receiver_cannot_see");
     config cfg;
+    cfg.pacing_enabled = true;
     cfg.initial_capacity_bps = 100'000'000;
     cfg.pacing_max_debt_us = 200'000;
     cfg.duplication_budget_bytes = 0;
@@ -1262,6 +1299,7 @@ void test_pacing_leaves_single_link_and_controls_alone()
 {
     named_case c("pacing_leaves_single_link_and_controls_alone");
     config cfg;
+    cfg.pacing_enabled = true; // the controls must be untouched even with pacing on
     cfg.initial_capacity_bps = 100'000'000;
     cfg.pacing_max_debt_us = 200'000;
     auto shards = make_shards(20, 55);
@@ -1306,6 +1344,7 @@ void test_reported_egress_queue_is_priced()
 {
     named_case c("reported_egress_queue_is_priced");
     config cfg;
+    cfg.pacing_enabled = true;
     cfg.initial_capacity_bps = 100'000'000;
     cfg.pacing_gain_pct = 100;
     cfg.pacing_max_debt_us = 200'000; // cap = 100 Mbps x 200 ms / 8 = 2.5 MB
@@ -1329,6 +1368,7 @@ void test_egress_drops_tighten_the_allowance()
 {
     named_case c("egress_drops_tighten_the_allowance");
     config cfg;
+    cfg.pacing_enabled = true;
     cfg.initial_capacity_bps = 100'000'000;
     cfg.pacing_gain_pct = 100;
     cfg.pacing_min_gain_pct = 25;
@@ -1363,6 +1403,7 @@ void test_clean_samples_restore_the_allowance()
 {
     named_case c("clean_samples_restore_the_allowance");
     config cfg;
+    cfg.pacing_enabled = true;
     cfg.initial_capacity_bps = 100'000'000;
     cfg.pacing_gain_pct = 100;
     cfg.pacing_min_gain_pct = 25;
@@ -1477,6 +1518,7 @@ int main()
     test_endpoint_parsing_and_links();
     test_secondary_endpoint_selection();
     test_endpoint_enumeration();
+    test_address_canonicalization();
     test_receiver_uplink_selection();
 
     if (failures)
