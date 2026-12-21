@@ -270,6 +270,9 @@ struct path_state
 
     uint64_t submitted_bytes = 0;
     uint64_t delivered_bytes = 0;
+    // Submission bytes for frames the receiver can no longer complete on this
+    // path: dropped, or delivered first by the other path. They are not a queue.
+    uint64_t retired_bytes = 0;
     uint64_t duplicate_shards = 0;
     uint64_t reorder_events = 0;
     uint64_t missing_shards = 0;
@@ -379,7 +382,11 @@ class scheduler
     uint64_t outstanding_bytes(path_index p) const
     {
         const auto & s = _paths[p];
-        return s.submitted_bytes - std::min(s.submitted_bytes, s.delivered_bytes);
+        // Charging a path forever for shards the receiver will never credit -
+        // dropped ones, or ones the other path delivered first - makes a lossy
+        // path look permanently congested and pins its capacity estimate low.
+        const uint64_t accounted = s.delivered_bytes + s.retired_bytes;
+        return s.submitted_bytes - std::min(s.submitted_bytes, accounted);
     }
 
     // Projected time until an additional extra_bytes would be delivered on p.
@@ -395,6 +402,24 @@ class scheduler
         _paths[p].submitted_bytes += bytes;
         if (_first_submit == time_point{})
             _first_submit = now;
+    }
+
+    // Credit accepted bytes to the video frame they belong to, so that bytes
+    // whose frame is out of reach stop counting as a queue on this path.
+    void note_frame_bytes(path_index p, uint64_t frame_idx, uint64_t bytes)
+    {
+        auto & slot = _frame_bytes[frame_idx % frame_bytes_slots];
+        if (not slot.valid or slot.frame_idx != frame_idx)
+        {
+            // The slot held a frame at least frame_bytes_slots behind this one,
+            // which at video rates is far beyond any frame deadline.
+            if (slot.valid)
+                retire_slot(slot);
+            slot = {};
+            slot.valid = true;
+            slot.frame_idx = frame_idx;
+        }
+        slot.submitted[p] += bytes;
     }
 
     // Immediate reaction: the kernel refused the datagram, or the send failed.
@@ -487,6 +512,11 @@ class scheduler
             s.duplicate_shards = c.duplicate_shards;
             s.reorder_events = c.reorder_events;
             s.missing_shards = c.missing_shards;
+
+            // Everything the receiver completed before this frame can no longer
+            // be recovered on this path, so it is no longer in flight here.
+            if (c.has_last_frame)
+                retire_before(path_index(i), c.last_frame_idx);
 
             if (dt_us > 0)
                 s.delivered_rate_bps = delivered_delta * 8'000'000ull / dt_us;
@@ -738,7 +768,8 @@ class scheduler
             out << " p" << i << "{" << (s.usable ? "up" : "down") << (s.healthy ? "" : ",degraded")
                 << ",cap_mbps=" << (s.est_capacity_bps / 1'000'000) << ",outstanding=" << outstanding_bytes(path_index(i))
                 << ",lat_us=" << s.latency_ewma_us << ",jit_us=" << s.jitter_ewma_us << ",stalls=" << s.stall_events
-                << ",dup=" << s.duplicate_shards << ",reorder=" << s.reorder_events << ",missing=" << s.missing_shards << "}";
+                << ",retired=" << s.retired_bytes << ",dup=" << s.duplicate_shards
+                << ",reorder=" << s.reorder_events << ",missing=" << s.missing_shards << "}";
         }
         return out.str();
     }
@@ -758,7 +789,38 @@ class scheduler
         bool valid = false;
     };
 
+    struct frame_bytes_slot
+    {
+        bool valid = false;
+        uint64_t frame_idx = 0;
+        std::array<uint64_t, path_count> submitted{};
+        std::array<bool, path_count> retired{};
+    };
+
+    void retire_slot(frame_bytes_slot & slot)
+    {
+        for (size_t i = 0; i < path_count; ++i)
+            if (not slot.retired[i])
+            {
+                slot.retired[i] = true;
+                _paths[i].retired_bytes += slot.submitted[i];
+            }
+    }
+
+    void retire_before(path_index p, uint64_t frame_idx)
+    {
+        for (auto & slot: _frame_bytes)
+            if (slot.valid and slot.frame_idx < frame_idx and not slot.retired[p])
+            {
+                slot.retired[p] = true;
+                _paths[p].retired_bytes += slot.submitted[p];
+            }
+    }
+
     static constexpr size_t frame_submit_slots = 64;
+    // Frames whose submitted bytes are still tracked per path. At 120 fps this
+    // covers about half a second, well past the frame deadline window.
+    static constexpr size_t frame_bytes_slots = 64;
     // Reference datagram used for the serialization-delay term.
     static constexpr uint64_t reference_bytes = 1'400;
 
@@ -809,6 +871,7 @@ class scheduler
     config _cfg;
     std::array<path_state, path_count> _paths{};
     std::array<frame_submit, frame_submit_slots> _frame_submit{};
+    std::array<frame_bytes_slot, frame_bytes_slots> _frame_bytes{};
     std::array<deadline_slot, 16> _deadlines{};
     std::optional<uint64_t> _feedback_seq;
     std::optional<path_index> _uplink_path;

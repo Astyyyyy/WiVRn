@@ -905,6 +905,11 @@ size_t wivrn::wivrn_connection::submit_cached(wivrn::multipath::path_index path,
 
 	auto sub = socket->send_many_counted(std::span(packets), blocking ? 0 : MSG_DONTWAIT);
 	_multipath_scheduler->note_submitted(path, sub.bytes, now);
+	// Retirement needs the frame the bytes belong to, and a flush of the
+	// pending cache can span several frames.
+	for (size_t i = 0; i < sub.submitted && i < entries.size(); ++i)
+		if (i < sub.message_bytes.size() and sub.message_bytes[i])
+			_multipath_scheduler->note_frame_bytes(path, entries[i]->key.frame_idx, sub.message_bytes[i]);
 
 	size_t accepted = 0;
 	for (size_t i = 0; i < sub.submitted && i < entries.size(); ++i)
@@ -1108,6 +1113,7 @@ void wivrn::wivrn_connection::send_video_batch_multipath(std::span<to_headset::v
 		auto socket = p == multipath::primary ? static_cast<UDP *>(&stream) : static_cast<UDP *>(&secondary);
 		auto sub = socket->send_many_counted(std::span(packets[p]), MSG_DONTWAIT);
 		sched.note_submitted(multipath::path_index(p), sub.bytes, now);
+		sched.note_frame_bytes(multipath::path_index(p), shards.front().frame_idx, sub.bytes);
 
 		for (size_t i = 0; i < sub.submitted and i < order[p].size(); ++i)
 		{

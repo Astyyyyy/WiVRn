@@ -293,6 +293,104 @@ void test_stalled_path_detected_from_feedback()
     CHECK(sched2.state(primary).healthy);
 }
 
+void test_lost_shards_stop_counting_as_queue()
+{
+    named_case c("lost_shards_stop_counting_as_queue");
+    config cfg;
+    cfg.stall_us = 8'000;
+    scheduler sched(cfg);
+
+    // The kernel accepted 1 MB of frame 10 on the primary; the receiver never
+    // credited any of it.
+    sched.note_submitted(primary, 1'000'000, t0);
+    sched.note_frame_bytes(primary, 10, 1'000'000);
+    CHECK_EQ(sched.outstanding_bytes(primary), uint64_t(1'000'000));
+
+    feedback seed;
+    seed.seq = 1;
+    sched.note_feedback(seed, t0);
+
+    // The receiver has since completed frame 12: those shards are gone, not
+    // queued, and must stop being charged to the path.
+    feedback fb;
+    fb.seq = 2;
+    fb.paths[primary].delivered_bytes = 0;
+    fb.paths[primary].has_last_frame = true;
+    fb.paths[primary].last_frame_idx = 12;
+    sched.note_feedback(fb, at_us(9'000));
+
+    CHECK_EQ(sched.state(primary).retired_bytes, uint64_t(1'000'000));
+    CHECK_EQ(sched.outstanding_bytes(primary), uint64_t(0));
+    // Nothing in flight is not a stall, so a starved path is not punished for it.
+    CHECK(sched.state(primary).healthy);
+    // Retirement is not delivery: no rate may be invented from it.
+    CHECK_EQ(sched.state(primary).delivered_rate_bps, uint64_t(0));
+}
+
+void test_starved_path_climbs_back_once_retired()
+{
+    named_case c("starved_path_climbs_back_once_retired");
+    config cfg;
+    cfg.initial_capacity_bps = 1'000'000;
+    cfg.min_capacity_bps = 1'000'000;
+    cfg.capacity_rise = 0.10;
+    scheduler sched(cfg);
+
+    // A stall takes an abandoned path to the capacity floor, where the phantom
+    // queue used to pin it: nothing was credited, so nothing could ever rise.
+    sched.note_submitted(primary, 100'000, t0);
+    sched.note_frame_bytes(primary, 1, 100'000);
+    sched.note_stall(primary, t0);
+    const uint64_t floor = sched.state(primary).est_capacity_bps;
+    CHECK_EQ(floor, cfg.min_capacity_bps);
+
+    feedback seed;
+    seed.seq = 1;
+    sched.note_feedback(seed, t0);
+
+    // A token share (10 kB per 25 ms = 3.2 Mbps) with the frame window moving
+    // forward must raise the estimate again, bounded by capacity_rise.
+    uint64_t delivered = 0;
+    uint64_t previous = floor;
+    for (int i = 0; i < 5; ++i)
+    {
+        delivered += 10'000;
+        sched.note_submitted(primary, 10'000, at_us(int64_t(i + 1) * 25'000));
+        sched.note_frame_bytes(primary, uint64_t(i + 2), 10'000);
+        feedback fb;
+        fb.seq = uint64_t(i + 2);
+        fb.paths[primary].delivered_bytes = delivered;
+        fb.paths[primary].has_last_frame = true;
+        fb.paths[primary].last_frame_idx = uint64_t(i + 2);
+        sched.note_feedback(fb, at_us(int64_t(i + 2) * 25'000));
+        const uint64_t cap = sched.state(primary).est_capacity_bps;
+        CHECK(cap > previous);
+        CHECK(cap <= previous + previous / 9); // +10% per sample, rounding slack
+        previous = cap;
+    }
+    // The queue it is charged for stays small, which is what lets it win work again.
+    CHECK(sched.outstanding_bytes(primary) <= 10'000);
+}
+
+void test_frame_accounting_is_bounded()
+{
+    named_case c("frame_accounting_is_bounded");
+    config cfg;
+    scheduler sched(cfg);
+
+    // 200 frames of one datagram each, no feedback at all. Frames older than the
+    // tracked window are retired when their slot is reused, so neither the
+    // per-frame table nor the outstanding figure can grow without bound.
+    for (uint64_t frame = 0; frame < 200; ++frame)
+    {
+        sched.note_submitted(primary, 1'400, t0);
+        sched.note_frame_bytes(primary, frame, 1'400);
+    }
+    // 64 slots hold the newest 64 frames; the other 136 were retired on eviction.
+    CHECK_EQ(sched.state(primary).retired_bytes, uint64_t(136 * 1'400));
+    CHECK_EQ(sched.outstanding_bytes(primary), uint64_t(64 * 1'400));
+}
+
 void test_capacity_falls_fast_and_rises_slowly()
 {
     named_case c("capacity_falls_fast_and_rises_slowly");
@@ -879,6 +977,9 @@ int main()
     test_stall_diverts_immediately();
     test_recovery_is_gradual();
     test_stalled_path_detected_from_feedback();
+    test_lost_shards_stop_counting_as_queue();
+    test_starved_path_climbs_back_once_retired();
+    test_frame_accounting_is_bounded();
     test_capacity_falls_fast_and_rises_slowly();
     test_excessive_jitter_marks_path_degraded();
     test_duplicate_feedback_is_ignored();
