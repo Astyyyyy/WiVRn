@@ -489,7 +489,10 @@ std::string interface_for_address_text(const std::string & address)
 	return {};
 }
 
-std::string local_interface_for_fd(int fd)
+// Interface owning a socket's own local address, plus the address text for the
+// log line when it cannot be resolved: a wildcard or an address the endpoint
+// enumeration does not list leaves the probe off, and that is worth seeing.
+std::pair<std::string, std::string> local_interface_for_fd(int fd)
 {
 	sockaddr_storage storage{};
 	socklen_t length = sizeof(storage);
@@ -498,7 +501,8 @@ std::string local_interface_for_fd(int fd)
 	char host[NI_MAXHOST]{};
 	if (getnameinfo(reinterpret_cast<const sockaddr *>(&storage), length, host, sizeof(host), nullptr, 0, NI_NUMERICHOST) != 0)
 		return {};
-	return interface_for_address_text(host);
+	const std::string address = host;
+	return {interface_for_address_text(address), address};
 }
 
 // The queue disc's own drop count and backlog, which is where egress datagrams
@@ -710,6 +714,9 @@ void wivrn::wivrn_connection::multipath_sample_tx_queues(std::chrono::steady_clo
 	if (not _multipath_config->pacing_enabled or not _multipath_config->queue_feedback_enabled)
 		return;
 
+	// Only filled while the interfaces are first resolved; the report below is
+	// printed once, and a primary that could not be resolved is worth naming.
+	std::string primary_unresolved;
 	if (not _multipath_tx_resolved)
 	{
 		_multipath_tx_resolved = true;
@@ -727,8 +734,11 @@ void wivrn::wivrn_connection::multipath_sample_tx_queues(std::chrono::steady_clo
 		}
 		if (_multipath_tx_ifaces[multipath::primary].empty() && stream)
 		{
-			if (auto detected = local_interface_for_fd(stream.get_fd()); !detected.empty())
+			auto [detected, address] = local_interface_for_fd(stream.get_fd());
+			if (!detected.empty())
 				_multipath_tx_ifaces[multipath::primary] = safe_tx_iface(detected);
+			else
+				primary_unresolved = address;
 		}
 		for (auto & name: _multipath_tx_ifaces)
 			if (not name.empty())
@@ -742,8 +752,11 @@ void wivrn::wivrn_connection::multipath_sample_tx_queues(std::chrono::steady_clo
 		for (size_t i = 0; i < _multipath_tx_ifaces.size(); ++i)
 			if (not _multipath_tx_ifaces[i].empty())
 				seen += (seen.empty() ? "" : ",") + std::string(i == multipath::primary ? "primary=" : "secondary=") + _multipath_tx_ifaces[i];
-		multipath_log(seen.empty() ? "tx queue probe unavailable; pacing stays estimate-only"
-		                           : "tx queue probe on: " + seen);
+		if (seen.empty())
+			multipath_log("tx queue probe unavailable; pacing stays estimate-only");
+		else
+			multipath_log("tx queue probe on: " + seen
+			              + (primary_unresolved.empty() ? "" : " (primary unresolved, local " + primary_unresolved + ")"));
 	}
 
 	// Cheap sysfs counters at the feedback cadence; the qdisc query is a process
